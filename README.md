@@ -215,9 +215,11 @@ data. It is implemented in `src/mcp/` on top of the same handlers the apps use.
   ownership checks. No admin handler is reachable, so an admin's token sees
   exactly their own data. Impersonation sessions cannot create or revoke tokens.
 - **Scopes**: `read` tokens can call only tools annotated `readOnlyHint`;
-  `write` tokens can additionally call the additive write tools (log
-  maintenance/fuel, create issue, update issue status, add expense, create
-  part, add stock, consume part). Nothing deletes.
+  `write` tokens can additionally call the write tools: the additive ones
+  (log maintenance/fuel, create issue, update issue status, add expense,
+  create part, add stock, consume part) and the master-data ones (create and
+  update motorcycle incl. marking it sold; add, update and reorder previous
+  owners). Updates change only the fields passed. Nothing deletes.
 - **Validation**: dates must be `YYYY-MM-DD`, numbers are range-checked,
   enumerations and currencies are validated against the configured values,
   text is trimmed and length-capped, unknown arguments are rejected. An

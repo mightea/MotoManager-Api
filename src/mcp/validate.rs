@@ -34,6 +34,9 @@ pub const OIL_TYPES: &[&str] = &["synthetic", "semi-synthetic", "mineral"];
 pub const FUEL_TYPES: &[&str] = &["95E10", "98E5", "Diesel"];
 pub const ISSUE_PRIORITIES: &[&str] = &["low", "medium", "high"];
 pub const ISSUE_STATUSES: &[&str] = &["new", "in_progress", "done"];
+pub const BRAKE_TYPES: &[&str] = &["disc", "drum"];
+pub const DRIVE_TYPES: &[&str] = &["chain", "shaft"];
+pub const MOTORCYCLE_STATUSES: &[&str] = &["active", "sold"];
 pub const EXPENSE_CATEGORIES: &[&str] = &[
     "Versicherung",
     "Steuern",
@@ -47,6 +50,7 @@ pub const MAX_ODO: i64 = 9_999_999;
 pub const MAX_AMOUNT: f64 = 10_000_000.0;
 pub const MAX_QUANTITY: i64 = 10_000;
 pub const MAX_FUEL_LITERS: f64 = 500.0;
+pub const MAX_TANK_LITERS: f64 = 100.0;
 pub const SHORT_TEXT: usize = 200;
 pub const LONG_TEXT: usize = 4000;
 
@@ -83,6 +87,78 @@ pub fn odo(value: i64) -> Validated<i64> {
         )));
     }
     Ok(value)
+}
+
+/// A non-odometer kilometre value that follows the same bounds as `odo`.
+pub fn km(field: &str, value: i64) -> Validated<i64> {
+    if !(0..=MAX_ODO).contains(&value) {
+        return Err(Invalid::new(format!(
+            "{field} must be between 0 and {MAX_ODO} kilometres"
+        )));
+    }
+    Ok(value)
+}
+
+/// Build year the way the apps store it: `YYYY` or `MM/YYYY`.
+pub fn model_year(field: &str, value: &str) -> Validated<String> {
+    let value = value.trim();
+    let (month, year) = match value.split_once('/') {
+        Some((m, y)) => (Some(m), y),
+        None => (None, value),
+    };
+    let digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
+    let month_ok =
+        month.is_none_or(|m| digits(m, 2) && m.parse::<u32>().is_ok_and(|m| (1..=12).contains(&m)));
+    let year_ok = digits(year, 4)
+        && year
+            .parse::<i32>()
+            .is_ok_and(|y| (1880..=2100).contains(&y));
+    if !month_ok || !year_ok {
+        return Err(Invalid::new(format!(
+            "{field} must be a year (YYYY) or month and year (MM/YYYY)"
+        )));
+    }
+    Ok(value.to_string())
+}
+
+/// A date that may only be known to the year: `YYYY` or `YYYY-MM-DD`.
+pub fn year_or_date(field: &str, value: &str) -> Validated<String> {
+    let trimmed = value.trim();
+    if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return match trimmed.parse::<i32>() {
+            Ok(y) if (1880..=2100).contains(&y) => Ok(trimmed.to_string()),
+            _ => Err(Invalid::new(format!("{field} has an implausible year"))),
+        };
+    }
+    date(field, trimmed).map_err(|_| {
+        Invalid::new(format!(
+            "{field} must be a year (YYYY) or a date (YYYY-MM-DD)"
+        ))
+    })
+}
+
+/// Loose shape check (`local@domain.tld`), enough to catch a swapped field.
+pub fn email(field: &str, value: Option<&str>) -> Validated<Option<String>> {
+    let Some(value) = text(field, value, SHORT_TEXT)? else {
+        return Ok(None);
+    };
+    let ok = !value.contains(char::is_whitespace)
+        && value
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'));
+    if !ok {
+        return Err(Invalid::new(format!("{field} must be an email address")));
+    }
+    Ok(Some(value))
+}
+
+pub fn tank_liters(field: &str, value: f64) -> Validated<f64> {
+    if !value.is_finite() || value <= 0.0 || value > MAX_TANK_LITERS {
+        return Err(Invalid::new(format!(
+            "{field} must be a positive number up to {MAX_TANK_LITERS}"
+        )));
+    }
+    Ok((value * 10.0).round() / 10.0)
 }
 
 /// Non-negative, finite money amount rounded to cents.
@@ -272,6 +348,28 @@ mod tests {
         );
         assert_eq!(text("d", Some("a\nb"), 200).unwrap().as_deref(), Some("ab"));
         assert!(required_text("title", " ", 200).is_err());
+    }
+
+    #[test]
+    fn motorcycle_and_owner_formats() {
+        assert_eq!(model_year("y", " 1997 ").unwrap(), "1997");
+        assert_eq!(model_year("y", "07/1997").unwrap(), "07/1997");
+        assert!(model_year("y", "13/1997").is_err());
+        assert!(model_year("y", "97").is_err());
+        assert!(model_year("y", "1997-07").is_err());
+        assert_eq!(year_or_date("d", "1984").unwrap(), "1984");
+        assert_eq!(year_or_date("d", "1984-05-01").unwrap(), "1984-05-01");
+        assert!(year_or_date("d", "01.05.1984").is_err());
+        assert!(year_or_date("d", "0001").is_err());
+        assert!(email("e", Some("not an email")).is_err());
+        assert!(email("e", Some("a@b")).is_err());
+        assert_eq!(
+            email("e", Some(" a@b.ch ")).unwrap().as_deref(),
+            Some("a@b.ch")
+        );
+        assert_eq!(email("e", Some(" ")).unwrap(), None);
+        assert!(tank_liters("t", 0.0).is_err());
+        assert!(km("sale_odo", -1).is_err());
     }
 
     #[test]

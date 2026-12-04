@@ -996,3 +996,401 @@ async fn parts_tools_keep_the_catalogue_private_and_track_stock() {
     .await;
     assert_tool_error(&body, "quantity must be");
 }
+
+// MARK: - Motorcycles and previous owners
+
+#[tokio::test]
+async fn motorcycle_tools_create_and_edit_but_never_delete() {
+    let env = setup().await;
+    let token = mint_token(&env, &env.alice_session, "writer", "write").await;
+
+    let created = tool_json(
+        &call_tool(
+            &env,
+            &token,
+            "create_motorcycle",
+            json!({
+                "make": "BMW", "model": "R 100 GS", "model_year": "07/1989",
+                "vin": "WB10000000", "number_plate": "ZH 1234",
+                "first_registration": "1989-08-01", "initial_odo": 42000,
+                "purchase_date": "2020-05-01", "purchase_price": 8500.0, "currency": "chf",
+                "fuel_tank_liters": 24.0, "is_veteran": true,
+                "front_brake_type": "disc", "rear_brake_type": "drum", "drive_type": "shaft"
+            }),
+        )
+        .await,
+    );
+    let bike = &created["motorcycle"];
+    let id = bike["id"].as_i64().unwrap();
+    assert_eq!(bike["userId"], env.alice_id);
+    assert_eq!(bike["fabricationDate"], "07/1989");
+    assert_eq!(bike["initialOdo"], 42000);
+    assert_eq!(bike["purchasePrice"], 8500.0);
+    assert_eq!(bike["normalizedPurchasePrice"], 8500.0);
+    assert_eq!(bike["currencyCode"], "CHF");
+    assert_eq!(bike["isVeteran"], true);
+    assert_eq!(bike["hasSidecar"], false);
+    assert_eq!(bike["status"], "active");
+    assert_eq!(bike["driveType"], "shaft");
+
+    // Only the passed fields change; `clear` empties optional ones.
+    let updated = tool_json(
+        &call_tool(
+            &env,
+            &token,
+            "update_motorcycle",
+            json!({
+                "motorcycle_id": id, "number_plate": "ZH 9999", "has_unknown_owners": true,
+                "clear": ["vin", "fuel_tank_liters"]
+            }),
+        )
+        .await,
+    );
+    let bike = &updated["motorcycle"];
+    assert_eq!(bike["numberPlate"], "ZH 9999");
+    assert_eq!(bike["hasUnknownOwners"], true);
+    assert_eq!(bike["vin"], Value::Null);
+    assert_eq!(bike["fuelTankSize"], Value::Null);
+    assert_eq!(bike["make"], "BMW");
+    assert_eq!(bike["fabricationDate"], "07/1989");
+    assert_eq!(bike["purchasePrice"], 8500.0);
+    assert_eq!(bike["isVeteran"], true);
+
+    // A new price reuses the stored currency; marking as sold keeps history.
+    let sold = tool_json(
+        &call_tool(
+            &env,
+            &token,
+            "update_motorcycle",
+            json!({
+                "motorcycle_id": id, "purchase_price": 9000.0,
+                "status": "sold", "sold_date": "2026-10-01", "sale_price": 9500.0,
+                "sale_currency": "CHF", "buyer_name": "Erika Muster", "sale_odo": 61000
+            }),
+        )
+        .await,
+    );
+    let bike = &sold["motorcycle"];
+    assert_eq!(bike["purchasePrice"], 9000.0);
+    assert_eq!(bike["normalizedPurchasePrice"], 9000.0);
+    assert_eq!(bike["currencyCode"], "CHF");
+    assert_eq!(bike["status"], "sold");
+    assert_eq!(bike["salePrice"], 9500.0);
+    assert_eq!(bike["normalizedSalePrice"], 9500.0);
+    assert_eq!(bike["saleOdo"], 61000);
+    assert_eq!(bike["buyerName"], "Erika Muster");
+
+    let cleared = tool_json(
+        &call_tool(
+            &env,
+            &token,
+            "update_motorcycle",
+            json!({ "motorcycle_id": id, "status": "active", "clear": ["sold_date", "sale_price", "buyer_name", "sale_odo"] }),
+        )
+        .await,
+    );
+    let bike = &cleared["motorcycle"];
+    assert_eq!(bike["status"], "active");
+    assert_eq!(bike["salePrice"], Value::Null);
+    assert_eq!(bike["normalizedSalePrice"], Value::Null);
+    assert_eq!(bike["soldDate"], Value::Null);
+
+    // Validation happens before anything is written.
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "create_motorcycle",
+            json!({ "make": " ", "model": "X" }),
+            "make is required",
+        ),
+        (
+            "create_motorcycle",
+            json!({ "make": "BMW", "model": "X", "model_year": "89" }),
+            "model_year",
+        ),
+        (
+            "create_motorcycle",
+            json!({ "make": "BMW", "model": "X", "purchase_price": 1.0 }),
+            "currency is required",
+        ),
+        (
+            "create_motorcycle",
+            json!({ "make": "BMW", "model": "X", "drive_type": "belt" }),
+            "drive_type must be one of",
+        ),
+        (
+            "create_motorcycle",
+            json!({ "make": "BMW", "model": "X", "status": "sold" }),
+            "",
+        ),
+        (
+            "update_motorcycle",
+            json!({ "motorcycle_id": id, "make": "" }),
+            "make is required",
+        ),
+        (
+            "update_motorcycle",
+            json!({ "motorcycle_id": id, "status": "archived" }),
+            "status must be one of",
+        ),
+        (
+            "update_motorcycle",
+            json!({ "motorcycle_id": id, "sale_odo": -1 }),
+            "sale_odo",
+        ),
+        (
+            "update_motorcycle",
+            json!({ "motorcycle_id": id, "clear": ["make"] }),
+            "clear must be one of",
+        ),
+        (
+            "update_motorcycle",
+            json!({ "motorcycle_id": id, "vin": "X1", "clear": ["vin"] }),
+            "both set and listed under clear",
+        ),
+        (
+            "update_motorcycle",
+            json!({ "motorcycle_id": id, "first_registration": "1.8.1989" }),
+            "YYYY-MM-DD",
+        ),
+    ];
+    for (tool, args, expected) in cases {
+        let body = call_tool(&env, &token, tool, args.clone()).await;
+        if expected.is_empty() {
+            // Unknown argument: rejected by the schema, as a tool or RPC error.
+            assert!(
+                body.get("error").is_some() || body["result"]["isError"] == json!(true),
+                "expected rejection for {args}: {body}"
+            );
+        } else {
+            assert_tool_error(&body, expected);
+        }
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM motorcycles WHERE userId = ?")
+        .bind(env.alice_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "failed calls must not create motorcycles");
+    let make: String = sqlx::query_scalar("SELECT make FROM motorcycles WHERE id = ?")
+        .bind(id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(make, "BMW");
+
+    // Another user's motorcycle is invisible, and read tokens cannot write.
+    let bobs = create_motorcycle(&env.pool, env.bob_id, "Honda", "CB500").await;
+    assert_tool_error(
+        &call_tool(
+            &env,
+            &token,
+            "update_motorcycle",
+            json!({ "motorcycle_id": bobs, "make": "Stolen" }),
+        )
+        .await,
+        "Not found",
+    );
+    let reader = mint_token(&env, &env.alice_session, "reader", "read").await;
+    for (tool, args) in [
+        ("create_motorcycle", json!({ "make": "BMW", "model": "X" })),
+        (
+            "update_motorcycle",
+            json!({ "motorcycle_id": id, "make": "X" }),
+        ),
+    ] {
+        assert_tool_error(&call_tool(&env, &reader, tool, args).await, "read-only");
+    }
+
+    // The tool set offers no way to delete either entity.
+    let (_, listed) = rpc(
+        &env,
+        &token,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "create_motorcycle",
+        "update_motorcycle",
+        "list_previous_owners",
+        "add_previous_owner",
+        "update_previous_owner",
+        "reorder_previous_owners",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "{expected} missing from {names:?}"
+        );
+    }
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("delete") || n.contains("remove")),
+        "no delete tools expected: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn previous_owner_tools_add_edit_and_reorder_within_the_users_garage() {
+    let env = setup().await;
+    let bike = create_motorcycle(&env.pool, env.alice_id, "BMW", "R 80").await;
+    let bobs = create_motorcycle(&env.pool, env.bob_id, "Honda", "CB500").await;
+    let token = mint_token(&env, &env.alice_session, "writer", "write").await;
+    let reader = mint_token(&env, &env.alice_session, "reader", "read").await;
+
+    let first = tool_json(
+        &call_tool(
+            &env,
+            &token,
+            "add_previous_owner",
+            json!({
+                "motorcycle_id": bike, "name": "Hans", "surname": "Muster", "purchase_date": "1984",
+                "address": "Hauptstrasse 1", "city": "Bern", "postcode": "3000", "country": "CH",
+                "phone_number": "+41 31 000 00 00", "email": "hans@example.com", "comments": "Erstbesitzer"
+            }),
+        )
+        .await,
+    );
+    let first_id = first["previousOwner"]["id"].as_i64().unwrap();
+    assert_eq!(first["previousOwner"]["purchaseDate"], "1984");
+    assert_eq!(first["previousOwner"]["sortOrder"], 0);
+    let second = tool_json(
+        &call_tool(
+            &env,
+            &token,
+            "add_previous_owner",
+            json!({ "motorcycle_id": bike, "name": "Erika", "surname": "Beispiel", "purchase_date": "1999-04-12" }),
+        )
+        .await,
+    );
+    let second_id = second["previousOwner"]["id"].as_i64().unwrap();
+    assert_eq!(second["previousOwner"]["sortOrder"], 1);
+
+    // Read tokens can list but not change.
+    let listed = tool_json(
+        &call_tool(
+            &env,
+            &reader,
+            "list_previous_owners",
+            json!({ "motorcycle_id": bike }),
+        )
+        .await,
+    );
+    assert_eq!(listed["previousOwners"].as_array().unwrap().len(), 2);
+    assert_tool_error(
+        &call_tool(
+            &env,
+            &reader,
+            "add_previous_owner",
+            json!({ "motorcycle_id": bike, "name": "A", "surname": "B" }),
+        )
+        .await,
+        "read-only",
+    );
+
+    // Partial update keeps the rest; `clear` empties optional fields.
+    let updated = tool_json(
+        &call_tool(
+            &env,
+            &token,
+            "update_previous_owner",
+            json!({ "motorcycle_id": bike, "owner_id": first_id, "city": "Thun", "clear": ["purchase_date", "email"] }),
+        )
+        .await,
+    );
+    let owner = &updated["previousOwner"];
+    assert_eq!(owner["city"], "Thun");
+    assert_eq!(owner["name"], "Hans");
+    assert_eq!(owner["address"], "Hauptstrasse 1");
+    assert_eq!(owner["comments"], "Erstbesitzer");
+    assert_eq!(owner["purchaseDate"], Value::Null);
+    assert_eq!(owner["email"], "");
+
+    let reordered = tool_json(
+        &call_tool(
+            &env,
+            &token,
+            "reorder_previous_owners",
+            json!({ "motorcycle_id": bike, "owner_ids": [second_id, first_id] }),
+        )
+        .await,
+    );
+    let order: Vec<i64> = reordered["previousOwners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(order, vec![second_id, first_id]);
+
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "add_previous_owner",
+            json!({ "motorcycle_id": bike, "name": "", "surname": "B" }),
+            "name is required",
+        ),
+        (
+            "add_previous_owner",
+            json!({ "motorcycle_id": bike, "name": "A", "surname": "B", "purchase_date": "12.04.1999" }),
+            "purchase_date",
+        ),
+        (
+            "add_previous_owner",
+            json!({ "motorcycle_id": bike, "name": "A", "surname": "B", "email": "nope" }),
+            "email",
+        ),
+        (
+            "add_previous_owner",
+            json!({ "motorcycle_id": bobs, "name": "A", "surname": "B" }),
+            "Not found",
+        ),
+        (
+            "list_previous_owners",
+            json!({ "motorcycle_id": bobs }),
+            "Not found",
+        ),
+        (
+            "update_previous_owner",
+            json!({ "motorcycle_id": bike, "owner_id": first_id, "surname": " " }),
+            "surname is required",
+        ),
+        (
+            "update_previous_owner",
+            json!({ "motorcycle_id": bike, "owner_id": first_id, "clear": ["name"] }),
+            "clear must be one of",
+        ),
+        (
+            "update_previous_owner",
+            json!({ "motorcycle_id": bike, "owner_id": first_id, "city": "X", "clear": ["city"] }),
+            "both set and listed under clear",
+        ),
+        (
+            "update_previous_owner",
+            json!({ "motorcycle_id": bobs, "owner_id": first_id, "city": "X" }),
+            "Not found",
+        ),
+        (
+            "update_previous_owner",
+            json!({ "motorcycle_id": bike, "owner_id": 999_999, "city": "X" }),
+            "Not found",
+        ),
+        (
+            "reorder_previous_owners",
+            json!({ "motorcycle_id": bike, "owner_ids": [first_id] }),
+            "exactly once",
+        ),
+    ];
+    for (tool, args, expected) in cases {
+        assert_tool_error(&call_tool(&env, &token, tool, args).await, expected);
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM previousOwners")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2, "failed calls must not create owners");
+}

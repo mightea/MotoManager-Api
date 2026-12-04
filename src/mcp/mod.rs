@@ -13,9 +13,10 @@
 //! - **Scope**: read tokens may only call tools annotated `read_only_hint`;
 //!   the check is central (`call_tool`) and defaults to "write" for any tool
 //!   without an explicit read-only annotation.
-//! - **Writes are additive**: create/log tools plus one status change; nothing
-//!   deletes. Inputs are validated (`validate`) before a handler is called and
-//!   unknown fields are rejected.
+//! - **Writes never delete**: create/log tools, one issue status change, and
+//!   field-level edits of motorcycles and their previous owners (master data
+//!   only; history is untouched). Inputs are validated (`validate`) before a
+//!   handler is called and unknown fields are rejected.
 //! - **Audit**: every tool call is written to `mcpAuditLog` with its outcome.
 
 pub mod auth;

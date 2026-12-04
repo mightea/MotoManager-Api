@@ -38,19 +38,25 @@ use crate::{
         expenses::ExpenseRequest,
         issues::{CreateIssueRequest, UpdateIssueRequest},
         maintenance::{MaintenanceFilter, MaintenanceRequest},
-        motorcycles::verify_motorcycle_ownership,
+        motorcycles::{verify_motorcycle_ownership, FieldMap},
         parts::{
             CreatePartConsumptionRequest, CreatePartRequest, CreatePartStockRequest, PartsFilter,
         },
+        previous_owners::{
+            CreatePreviousOwnerRequest, ReorderPreviousOwnersRequest, UpdatePreviousOwnerRequest,
+        },
         torque_specs::TorqueFilter,
     },
+    models::Motorcycle,
 };
 
 const SERVER_INSTRUCTIONS: &str = "MotoManager is a motorcycle fleet manager (maintenance log, \
 fuel stops, issues, parts inventory, recurring expenses). All tools act as the owner of the API \
 token and only ever see that user's own data. Dates are YYYY-MM-DD, distances are kilometres, \
 fuel is litres. Call list_motorcycles first to learn the motorcycle IDs, and pass an \
-idempotency_key when you might retry a write. Read-only tokens cannot call the write tools.";
+idempotency_key when you might retry a write. Motorcycles and their previous owners can be \
+created and edited (update_motorcycle, update_previous_owner change only the fields you pass); \
+nothing can be deleted. Read-only tokens cannot call the write tools.";
 
 const AUDIT_RETENTION_DAYS: i64 = 90;
 const AUDIT_ARGS_MAX_CHARS: usize = 4000;
@@ -323,6 +329,381 @@ pub struct ConsumePartParams {
     pub idempotency_key: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateMotorcycleParams {
+    /// Manufacturer, e.g. BMW.
+    pub make: String,
+    /// Model name, e.g. R 100 GS.
+    pub model: String,
+    /// Build year as YYYY, or month and year as MM/YYYY.
+    pub model_year: Option<String>,
+    /// Vehicle identification number (frame number).
+    pub vin: Option<String>,
+    /// Engine number.
+    pub engine_number: Option<String>,
+    /// Official vehicle register number (Swiss "Stammnummer").
+    pub vehicle_nr: Option<String>,
+    /// Licence plate.
+    pub number_plate: Option<String>,
+    /// Date of first registration, YYYY-MM-DD.
+    pub first_registration: Option<String>,
+    /// Odometer reading in kilometres when the user took the bike over
+    /// (default 0).
+    pub initial_odo: Option<i64>,
+    /// Date the user bought the bike, YYYY-MM-DD.
+    pub purchase_date: Option<String>,
+    /// Purchase price in `currency`.
+    pub purchase_price: Option<f64>,
+    /// ISO currency code of the purchase price, e.g. CHF. Required when
+    /// purchase_price is given.
+    pub currency: Option<String>,
+    /// Fuel tank capacity in litres.
+    pub fuel_tank_liters: Option<f64>,
+    /// Registered as a veteran/classic vehicle (default false).
+    pub is_veteran: Option<bool>,
+    /// Has a sidecar (default false).
+    pub has_sidecar: Option<bool>,
+    /// The ownership history is incomplete: there were further previous
+    /// owners nobody could identify (default false).
+    pub has_unknown_owners: Option<bool>,
+    /// Front brake: disc or drum.
+    pub front_brake_type: Option<String>,
+    /// Rear brake: disc or drum.
+    pub rear_brake_type: Option<String>,
+    /// Sidecar brake: disc or drum.
+    pub sidecar_brake_type: Option<String>,
+    /// Final drive: chain or shaft.
+    pub drive_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateMotorcycleParams {
+    /// ID of the motorcycle (from list_motorcycles).
+    pub motorcycle_id: i64,
+    /// Manufacturer, e.g. BMW.
+    pub make: Option<String>,
+    /// Model name, e.g. R 100 GS.
+    pub model: Option<String>,
+    /// Build year as YYYY, or month and year as MM/YYYY.
+    pub model_year: Option<String>,
+    /// Vehicle identification number (frame number).
+    pub vin: Option<String>,
+    /// Engine number.
+    pub engine_number: Option<String>,
+    /// Official vehicle register number (Swiss "Stammnummer").
+    pub vehicle_nr: Option<String>,
+    /// Licence plate.
+    pub number_plate: Option<String>,
+    /// Date of first registration, YYYY-MM-DD.
+    pub first_registration: Option<String>,
+    /// Odometer reading in kilometres when the user took the bike over.
+    pub initial_odo: Option<i64>,
+    /// Current odometer reading in kilometres entered by hand; it counts
+    /// when it is higher than the latest logged record.
+    pub manual_odo: Option<i64>,
+    /// Date the user bought the bike, YYYY-MM-DD.
+    pub purchase_date: Option<String>,
+    /// Purchase price in `currency`.
+    pub purchase_price: Option<f64>,
+    /// ISO currency code of the purchase price, e.g. CHF. When omitted the
+    /// currency already stored on the motorcycle is used.
+    pub currency: Option<String>,
+    /// Fuel tank capacity in litres.
+    pub fuel_tank_liters: Option<f64>,
+    /// Registered as a veteran/classic vehicle.
+    pub is_veteran: Option<bool>,
+    /// Has a sidecar.
+    pub has_sidecar: Option<bool>,
+    /// The ownership history is incomplete: there were further previous
+    /// owners nobody could identify.
+    pub has_unknown_owners: Option<bool>,
+    /// Front brake: disc or drum.
+    pub front_brake_type: Option<String>,
+    /// Rear brake: disc or drum.
+    pub rear_brake_type: Option<String>,
+    /// Sidecar brake: disc or drum.
+    pub sidecar_brake_type: Option<String>,
+    /// Final drive: chain or shaft.
+    pub drive_type: Option<String>,
+    /// Lifecycle status: active or sold. A sold motorcycle keeps its whole
+    /// history; set it back to active to undo.
+    pub status: Option<String>,
+    /// Date the bike was sold, YYYY-MM-DD.
+    pub sold_date: Option<String>,
+    /// Sale price in `sale_currency`.
+    pub sale_price: Option<f64>,
+    /// ISO currency code of the sale price. When omitted the sale currency
+    /// already stored on the motorcycle is used.
+    pub sale_currency: Option<String>,
+    /// Name of the buyer.
+    pub buyer_name: Option<String>,
+    /// Odometer reading in kilometres at the sale.
+    pub sale_odo: Option<i64>,
+    /// Optional fields to empty, by parameter name. Allowed: model_year,
+    /// vin, engine_number, vehicle_nr, number_plate, first_registration,
+    /// manual_odo, purchase_date, purchase_price, fuel_tank_liters,
+    /// front_brake_type, rear_brake_type, sidecar_brake_type, drive_type,
+    /// sold_date, sale_price, buyer_name, sale_odo.
+    pub clear: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddPreviousOwnerParams {
+    /// ID of the motorcycle (from list_motorcycles).
+    pub motorcycle_id: i64,
+    /// First name.
+    pub name: String,
+    /// Family name.
+    pub surname: String,
+    /// When this owner bought the bike: a year (YYYY) or a date
+    /// (YYYY-MM-DD).
+    pub purchase_date: Option<String>,
+    /// Street and house number.
+    pub address: Option<String>,
+    /// City.
+    pub city: Option<String>,
+    /// Postcode.
+    pub postcode: Option<String>,
+    /// Country.
+    pub country: Option<String>,
+    /// Phone number.
+    pub phone_number: Option<String>,
+    /// Email address.
+    pub email: Option<String>,
+    /// Free-text notes about this owner (up to 4000 characters).
+    pub comments: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePreviousOwnerParams {
+    /// ID of the motorcycle the owner belongs to.
+    pub motorcycle_id: i64,
+    /// ID of the previous owner (from list_previous_owners).
+    pub owner_id: i64,
+    /// First name.
+    pub name: Option<String>,
+    /// Family name.
+    pub surname: Option<String>,
+    /// When this owner bought the bike: a year (YYYY) or a date
+    /// (YYYY-MM-DD).
+    pub purchase_date: Option<String>,
+    /// Street and house number.
+    pub address: Option<String>,
+    /// City.
+    pub city: Option<String>,
+    /// Postcode.
+    pub postcode: Option<String>,
+    /// Country.
+    pub country: Option<String>,
+    /// Phone number.
+    pub phone_number: Option<String>,
+    /// Email address.
+    pub email: Option<String>,
+    /// Free-text notes about this owner (up to 4000 characters). Replaces
+    /// the existing notes and their formatting.
+    pub comments: Option<String>,
+    /// Optional fields to empty, by parameter name. Allowed: purchase_date,
+    /// address, city, postcode, country, phone_number, email, comments.
+    pub clear: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReorderPreviousOwnersParams {
+    /// ID of the motorcycle (from list_motorcycles).
+    pub motorcycle_id: i64,
+    /// Every previous-owner ID of this motorcycle exactly once, in the
+    /// order they should be shown.
+    pub owner_ids: Vec<i64>,
+}
+
+/// The motorcycle attributes `create_motorcycle` and `update_motorcycle`
+/// share, so both validate them through one code path.
+#[derive(Default)]
+struct MotorcycleAttrs {
+    make: Option<String>,
+    model: Option<String>,
+    model_year: Option<String>,
+    vin: Option<String>,
+    engine_number: Option<String>,
+    vehicle_nr: Option<String>,
+    number_plate: Option<String>,
+    first_registration: Option<String>,
+    initial_odo: Option<i64>,
+    manual_odo: Option<i64>,
+    purchase_date: Option<String>,
+    fuel_tank_liters: Option<f64>,
+    is_veteran: Option<bool>,
+    has_sidecar: Option<bool>,
+    has_unknown_owners: Option<bool>,
+    front_brake_type: Option<String>,
+    rear_brake_type: Option<String>,
+    sidecar_brake_type: Option<String>,
+    drive_type: Option<String>,
+    status: Option<String>,
+    sold_date: Option<String>,
+    buyer_name: Option<String>,
+    sale_odo: Option<i64>,
+}
+
+impl MotorcycleAttrs {
+    /// Validate every given attribute and render it under the form key the
+    /// motorcycle handlers read. Absent attributes produce no entry, which
+    /// the handlers treat as "default" (create) or "keep" (update).
+    fn into_fields(self) -> v::Validated<FieldMap> {
+        let mut fields = FieldMap::new();
+        let mut put = |key: &str, value: Option<String>| {
+            if let Some(value) = value {
+                fields.insert(key.to_string(), value);
+            }
+        };
+        let opt_date = |field: &str, value: Option<String>| match value {
+            Some(d) => v::date(field, &d).map(Some),
+            None => Ok(None),
+        };
+        let opt_km = |field: &str, value: Option<i64>| match value {
+            Some(km) => v::km(field, km).map(|km| Some(km.to_string())),
+            None => Ok(None),
+        };
+        let flag = |value: Option<bool>| value.map(|b| b.to_string());
+
+        put(
+            "make",
+            v::text("make", self.make.as_deref(), v::SHORT_TEXT)?,
+        );
+        put(
+            "model",
+            v::text("model", self.model.as_deref(), v::SHORT_TEXT)?,
+        );
+        put(
+            "fabricationDate",
+            match self.model_year.as_deref() {
+                Some(y) => Some(v::model_year("model_year", y)?),
+                None => None,
+            },
+        );
+        put("vin", v::text("vin", self.vin.as_deref(), v::SHORT_TEXT)?);
+        put(
+            "engineNumber",
+            v::text(
+                "engine_number",
+                self.engine_number.as_deref(),
+                v::SHORT_TEXT,
+            )?,
+        );
+        put(
+            "vehicleNr",
+            v::text("vehicle_nr", self.vehicle_nr.as_deref(), v::SHORT_TEXT)?,
+        );
+        put(
+            "numberPlate",
+            v::text("number_plate", self.number_plate.as_deref(), v::SHORT_TEXT)?,
+        );
+        put(
+            "firstRegistration",
+            opt_date("first_registration", self.first_registration)?,
+        );
+        put("initialOdo", opt_km("initial_odo", self.initial_odo)?);
+        put("manualOdo", opt_km("manual_odo", self.manual_odo)?);
+        put(
+            "purchaseDate",
+            opt_date("purchase_date", self.purchase_date)?,
+        );
+        put(
+            "fuelTankSize",
+            match self.fuel_tank_liters {
+                Some(l) => Some(v::tank_liters("fuel_tank_liters", l)?.to_string()),
+                None => None,
+            },
+        );
+        put("isVeteran", flag(self.is_veteran));
+        put("hasSidecar", flag(self.has_sidecar));
+        put("hasUnknownOwners", flag(self.has_unknown_owners));
+        for (key, field, value) in [
+            ("frontBrakeType", "front_brake_type", &self.front_brake_type),
+            ("rearBrakeType", "rear_brake_type", &self.rear_brake_type),
+            (
+                "sidecarBrakeType",
+                "sidecar_brake_type",
+                &self.sidecar_brake_type,
+            ),
+        ] {
+            put(
+                key,
+                v::optional_one_of(field, value.as_deref(), v::BRAKE_TYPES)?,
+            );
+        }
+        put(
+            "driveType",
+            v::optional_one_of("drive_type", self.drive_type.as_deref(), v::DRIVE_TYPES)?,
+        );
+        put(
+            "status",
+            v::optional_one_of("status", self.status.as_deref(), v::MOTORCYCLE_STATUSES)?,
+        );
+        put("soldDate", opt_date("sold_date", self.sold_date)?);
+        put(
+            "buyerName",
+            v::text("buyer_name", self.buyer_name.as_deref(), v::SHORT_TEXT)?,
+        );
+        put("saleOdo", opt_km("sale_odo", self.sale_odo)?);
+        Ok(fields)
+    }
+}
+
+/// `clear` names of `update_motorcycle` and the form keys they empty.
+const MOTORCYCLE_CLEARABLE: &[(&str, &[&str])] = &[
+    ("model_year", &["fabricationDate"]),
+    ("vin", &["vin"]),
+    ("engine_number", &["engineNumber"]),
+    ("vehicle_nr", &["vehicleNr"]),
+    ("number_plate", &["numberPlate"]),
+    ("first_registration", &["firstRegistration"]),
+    ("manual_odo", &["manualOdo"]),
+    ("purchase_date", &["purchaseDate"]),
+    (
+        "purchase_price",
+        &["purchasePrice", "normalizedPurchasePrice"],
+    ),
+    ("fuel_tank_liters", &["fuelTankSize"]),
+    ("front_brake_type", &["frontBrakeType"]),
+    ("rear_brake_type", &["rearBrakeType"]),
+    ("sidecar_brake_type", &["sidecarBrakeType"]),
+    ("drive_type", &["driveType"]),
+    ("sold_date", &["soldDate"]),
+    ("sale_price", &["salePrice", "normalizedSalePrice"]),
+    ("buyer_name", &["buyerName"]),
+    ("sale_odo", &["saleOdo"]),
+];
+
+/// `clear` names of `update_previous_owner` and their request keys.
+const OWNER_CLEARABLE: &[(&str, &str)] = &[
+    ("purchase_date", "purchaseDate"),
+    ("address", "address"),
+    ("city", "city"),
+    ("postcode", "postcode"),
+    ("country", "country"),
+    ("phone_number", "phoneNumber"),
+    ("email", "email"),
+    ("comments", "comments"),
+];
+
+/// Validate a `clear` list against the allowed names; duplicates collapse.
+fn clear_list(clear: Option<Vec<String>>, allowed: &[&str]) -> v::Validated<Vec<String>> {
+    let mut names = Vec::new();
+    for name in clear.unwrap_or_default() {
+        let name = v::one_of("clear", &name, allowed)?;
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 // MARK: - Tools
 
 #[tool_router]
@@ -571,6 +952,25 @@ impl McpServer {
             AuthUser(p.user),
             Path(args.motorcycle_id),
             Query(TorqueFilter { since: None }),
+        )
+        .await?;
+        json_result(value)
+    }
+
+    #[tool(
+        name = "list_previous_owners",
+        description = "Previous owners of one motorcycle in display order: name, when they bought the bike, contact details and notes. `comments` is plain text; `commentsMarkup` is its formatted twin when present. Whether further, unidentified owners exist is the motorcycle's `hasUnknownOwners` flag (list_motorcycles).",
+        annotations(title = "List previous owners", read_only_hint = true)
+    )]
+    async fn list_previous_owners(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<MotorcycleIdParams>,
+    ) -> ToolResult {
+        let Json(value) = handlers::previous_owners::list_previous_owners(
+            self.state(),
+            AuthUser(p.user),
+            Path(args.motorcycle_id),
         )
         .await?;
         json_result(value)
@@ -971,9 +1371,357 @@ impl McpServer {
                 .await?;
         json_result(value)
     }
+
+    // ---- motorcycles and previous owners (create and edit, no delete) ----
+
+    #[tool(
+        name = "create_motorcycle",
+        description = "Add a motorcycle to the user's garage. Only make and model are required. There is no idempotency key: check list_motorcycles before retrying so the bike is not added twice. Photos, the model series and odometer replacements are managed in the app.",
+        annotations(
+            title = "Create motorcycle",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn create_motorcycle(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<CreateMotorcycleParams>,
+    ) -> ToolResult {
+        // Required on create; `into_fields` would silently skip a blank.
+        v::required_text("make", &args.make, v::SHORT_TEXT)?;
+        v::required_text("model", &args.model, v::SHORT_TEXT)?;
+        let mut fields = MotorcycleAttrs {
+            make: Some(args.make),
+            model: Some(args.model),
+            model_year: args.model_year,
+            vin: args.vin,
+            engine_number: args.engine_number,
+            vehicle_nr: args.vehicle_nr,
+            number_plate: args.number_plate,
+            first_registration: args.first_registration,
+            initial_odo: args.initial_odo,
+            purchase_date: args.purchase_date,
+            fuel_tank_liters: args.fuel_tank_liters,
+            is_veteran: args.is_veteran,
+            has_sidecar: args.has_sidecar,
+            has_unknown_owners: args.has_unknown_owners,
+            front_brake_type: args.front_brake_type,
+            rear_brake_type: args.rear_brake_type,
+            sidecar_brake_type: args.sidecar_brake_type,
+            drive_type: args.drive_type,
+            ..Default::default()
+        }
+        .into_fields()?;
+        self.price_fields(
+            &mut fields,
+            ("purchase_price", "currency"),
+            ("purchasePrice", "normalizedPurchasePrice", "currencyCode"),
+            (args.purchase_price, args.currency.as_deref()),
+            (None, None),
+        )
+        .await?;
+
+        let (_, Json(value)) =
+            handlers::motorcycles::create_motorcycle_from_fields(&self.pool, &p.user, fields, None)
+                .await?;
+        json_result(value)
+    }
+
+    #[tool(
+        name = "update_motorcycle",
+        description = "Edit a motorcycle's master data, or mark it as sold (status \"sold\" with sold_date, sale_price, buyer_name, sale_odo). Only the fields you pass change; list an optional field under `clear` to empty it. Cannot delete a motorcycle or touch its maintenance history.",
+        annotations(
+            title = "Update motorcycle",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn update_motorcycle(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<UpdateMotorcycleParams>,
+    ) -> ToolResult {
+        let existing: Motorcycle =
+            handlers::motorcycles::load_owned_motorcycle(&self.pool, args.motorcycle_id, p.user.id)
+                .await?;
+        for (field, value) in [("make", &args.make), ("model", &args.model)] {
+            if let Some(value) = value {
+                v::required_text(field, value, v::SHORT_TEXT)?;
+            }
+        }
+        let allowed: Vec<&str> = MOTORCYCLE_CLEARABLE.iter().map(|(name, _)| *name).collect();
+        let clear = clear_list(args.clear, &allowed)?;
+
+        let mut fields = MotorcycleAttrs {
+            make: args.make,
+            model: args.model,
+            model_year: args.model_year,
+            vin: args.vin,
+            engine_number: args.engine_number,
+            vehicle_nr: args.vehicle_nr,
+            number_plate: args.number_plate,
+            first_registration: args.first_registration,
+            initial_odo: args.initial_odo,
+            manual_odo: args.manual_odo,
+            purchase_date: args.purchase_date,
+            fuel_tank_liters: args.fuel_tank_liters,
+            is_veteran: args.is_veteran,
+            has_sidecar: args.has_sidecar,
+            has_unknown_owners: args.has_unknown_owners,
+            front_brake_type: args.front_brake_type,
+            rear_brake_type: args.rear_brake_type,
+            sidecar_brake_type: args.sidecar_brake_type,
+            drive_type: args.drive_type,
+            status: args.status,
+            sold_date: args.sold_date,
+            buyer_name: args.buyer_name,
+            sale_odo: args.sale_odo,
+        }
+        .into_fields()?;
+        self.price_fields(
+            &mut fields,
+            ("purchase_price", "currency"),
+            ("purchasePrice", "normalizedPurchasePrice", "currencyCode"),
+            (args.purchase_price, args.currency.as_deref()),
+            (existing.purchase_price, existing.currency_code.as_deref()),
+        )
+        .await?;
+        self.price_fields(
+            &mut fields,
+            ("sale_price", "sale_currency"),
+            ("salePrice", "normalizedSalePrice", "saleCurrencyCode"),
+            (args.sale_price, args.sale_currency.as_deref()),
+            (existing.sale_price, existing.sale_currency_code.as_deref()),
+        )
+        .await?;
+
+        // The handlers read an empty form value as "clear this column".
+        for name in &clear {
+            let keys = MOTORCYCLE_CLEARABLE
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, keys)| *keys)
+                .unwrap_or_default();
+            if fields.contains_key(keys[0]) {
+                return Err(v::Invalid(format!(
+                    "{name} is both set and listed under clear; pick one"
+                ))
+                .into());
+            }
+            for key in keys {
+                fields.insert((*key).to_string(), String::new());
+            }
+        }
+
+        let image = existing.image.clone();
+        let Json(value) = handlers::motorcycles::apply_motorcycle_update(
+            &self.pool, p.user.id, existing, fields, image,
+        )
+        .await?;
+        json_result(value)
+    }
+
+    #[tool(
+        name = "add_previous_owner",
+        description = "Record a previous owner of a motorcycle; the new entry goes to the end of the list (reorder_previous_owners changes the order). Additive: never edits or deletes. There is no idempotency key: check list_previous_owners before retrying.",
+        annotations(
+            title = "Add previous owner",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn add_previous_owner(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<AddPreviousOwnerParams>,
+    ) -> ToolResult {
+        let body = CreatePreviousOwnerRequest {
+            name: v::required_text("name", &args.name, v::SHORT_TEXT)?,
+            surname: v::required_text("surname", &args.surname, v::SHORT_TEXT)?,
+            purchase_date: match args.purchase_date.as_deref().map(str::trim) {
+                Some(d) if !d.is_empty() => Some(v::year_or_date("purchase_date", d)?),
+                _ => None,
+            },
+            address: v::text("address", args.address.as_deref(), v::SHORT_TEXT)?,
+            city: v::text("city", args.city.as_deref(), v::SHORT_TEXT)?,
+            postcode: v::text("postcode", args.postcode.as_deref(), v::SHORT_TEXT)?,
+            country: v::text("country", args.country.as_deref(), v::SHORT_TEXT)?,
+            phone_number: v::text("phone_number", args.phone_number.as_deref(), v::SHORT_TEXT)?,
+            email: v::email("email", args.email.as_deref())?,
+            comments: v::text("comments", args.comments.as_deref(), v::LONG_TEXT)?,
+            comments_markup: None,
+        };
+        let (_, Json(value)) = handlers::previous_owners::create_previous_owner(
+            self.state(),
+            AuthUser(p.user),
+            Path(args.motorcycle_id),
+            Json(body),
+        )
+        .await?;
+        json_result(value)
+    }
+
+    #[tool(
+        name = "update_previous_owner",
+        description = "Edit one previous owner of a motorcycle. Only the fields you pass change; list an optional field under `clear` to empty it. Cannot delete an owner.",
+        annotations(
+            title = "Update previous owner",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn update_previous_owner(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<UpdatePreviousOwnerParams>,
+    ) -> ToolResult {
+        let allowed: Vec<&str> = OWNER_CLEARABLE.iter().map(|(name, _)| *name).collect();
+        let clear = clear_list(args.clear, &allowed)?;
+
+        // Built as JSON because the request type tells "absent" (keep) from
+        // null (clear) for the purchase date.
+        let mut body = serde_json::Map::new();
+        let mut put = |key: &str, value: Option<String>| {
+            if let Some(value) = value {
+                body.insert(key.to_string(), Value::String(value));
+            }
+        };
+        for (key, field, value) in [
+            ("name", "name", &args.name),
+            ("surname", "surname", &args.surname),
+        ] {
+            if let Some(value) = value {
+                put(key, Some(v::required_text(field, value, v::SHORT_TEXT)?));
+            }
+        }
+        put(
+            "purchaseDate",
+            match args.purchase_date.as_deref().map(str::trim) {
+                Some(d) if !d.is_empty() => Some(v::year_or_date("purchase_date", d)?),
+                _ => None,
+            },
+        );
+        for (key, field, value) in [
+            ("address", "address", &args.address),
+            ("city", "city", &args.city),
+            ("postcode", "postcode", &args.postcode),
+            ("country", "country", &args.country),
+            ("phoneNumber", "phone_number", &args.phone_number),
+        ] {
+            put(key, v::text(field, value.as_deref(), v::SHORT_TEXT)?);
+        }
+        put("email", v::email("email", args.email.as_deref())?);
+        put(
+            "comments",
+            v::text("comments", args.comments.as_deref(), v::LONG_TEXT)?,
+        );
+        for name in &clear {
+            let key = OWNER_CLEARABLE
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, key)| *key)
+                .unwrap_or_default();
+            if body.contains_key(key) {
+                return Err(v::Invalid(format!(
+                    "{name} is both set and listed under clear; pick one"
+                ))
+                .into());
+            }
+            // The purchase date clears with null; the other columns only
+            // accept a replacement, so they are emptied with "".
+            let empty = if key == "purchaseDate" {
+                Value::Null
+            } else {
+                Value::String(String::new())
+            };
+            body.insert(key.to_string(), empty);
+        }
+        let body: UpdatePreviousOwnerRequest = serde_json::from_value(Value::Object(body))
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+        let Json(value) = handlers::previous_owners::update_previous_owner(
+            self.state(),
+            AuthUser(p.user),
+            Path((args.motorcycle_id, args.owner_id)),
+            Json(body),
+        )
+        .await?;
+        json_result(value)
+    }
+
+    #[tool(
+        name = "reorder_previous_owners",
+        description = "Set the display order of a motorcycle's previous owners. `owner_ids` must contain every owner of the motorcycle exactly once (from list_previous_owners).",
+        annotations(
+            title = "Reorder previous owners",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn reorder_previous_owners(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<ReorderPreviousOwnersParams>,
+    ) -> ToolResult {
+        if args.owner_ids.len() > MAX_LIST_LIMIT {
+            return Err(v::Invalid("owner_ids: too many entries".to_string()).into());
+        }
+        let Json(value) = handlers::previous_owners::reorder_previous_owners(
+            self.state(),
+            AuthUser(p.user),
+            Path(args.motorcycle_id),
+            Json(ReorderPreviousOwnersRequest {
+                owner_ids: args.owner_ids,
+            }),
+        )
+        .await?;
+        json_result(value)
+    }
 }
 
 impl McpServer {
+    /// Fill the price / normalized price / currency form keys for a
+    /// motorcycle. A new amount or currency falls back to the stored
+    /// counterpart, so changing one re-derives the normalized (CHF) value;
+    /// an amount with no currency at all is rejected rather than guessed.
+    async fn price_fields(
+        &self,
+        fields: &mut FieldMap,
+        (amount_field, currency_field): (&str, &str),
+        (amount_key, normalized_key, currency_key): (&str, &str, &str),
+        (amount, currency): (Option<f64>, Option<&str>),
+        (stored_amount, stored_currency): (Option<f64>, Option<&str>),
+    ) -> Result<(), ToolFailure> {
+        if amount.is_none() && currency.is_none() {
+            return Ok(());
+        }
+        let Some(amount) = amount.or(stored_amount) else {
+            // Currency only, nothing to price yet.
+            let cur = v::currency(&self.pool, currency.unwrap_or_default()).await?;
+            fields.insert(currency_key.to_string(), cur.code);
+            return Ok(());
+        };
+        let Some(currency) = currency.or(stored_currency) else {
+            return Err(v::Invalid(format!(
+                "{currency_field} is required when {amount_field} is given"
+            ))
+            .into());
+        };
+        let amount = v::amount(amount_field, amount)?;
+        let cur = v::currency(&self.pool, currency).await?;
+        let normalized = ((amount * cur.conversion_factor) * 100.0).round() / 100.0;
+        fields.insert(amount_key.to_string(), amount.to_string());
+        fields.insert(normalized_key.to_string(), normalized.to_string());
+        fields.insert(currency_key.to_string(), cur.code);
+        Ok(())
+    }
+
     /// Validates an optional amount + currency pair and derives the
     /// normalized (CHF) value the way the webapp does. A cost without a
     /// currency is rejected rather than guessed.

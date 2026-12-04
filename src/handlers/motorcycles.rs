@@ -15,7 +15,7 @@ use crate::{
     error::{AppError, AppResult},
     models::{
         Document, Issue, Location, MaintenanceRecord, Motorcycle, MotorcycleWithStats,
-        PreviousOwner, TorqueSpec,
+        PreviousOwner, TorqueSpec, User,
     },
 };
 
@@ -40,7 +40,7 @@ pub(crate) async fn save_image(
     Ok(filename)
 }
 
-type FieldMap = std::collections::HashMap<String, String>;
+pub(crate) type FieldMap = std::collections::HashMap<String, String>;
 
 /// Read an optional text field with clear semantics: absent = keep `existing`,
 /// empty = clear (NULL), value = replace. Multipart forms can't send null, so
@@ -197,6 +197,18 @@ pub async fn create_motorcycle(
         }
     }
 
+    create_motorcycle_from_fields(&pool, &user, fields, image_filename).await
+}
+
+/// Insert a motorcycle from already-parsed form fields. Shared by the
+/// multipart endpoint and the MCP `create_motorcycle` tool, so both apply
+/// the same defaults and checks.
+pub(crate) async fn create_motorcycle_from_fields(
+    pool: &SqlitePool,
+    user: &User,
+    fields: FieldMap,
+    image_filename: Option<String>,
+) -> AppResult<(StatusCode, Json<Value>)> {
     let make = fields
         .get("make")
         .cloned()
@@ -242,7 +254,7 @@ pub async fn create_motorcycle(
     let currency_code = create_text(&fields, "currencyCode");
     let series_id: Option<i64> = fields.get("seriesId").and_then(|v| v.parse().ok());
     if let Some(sid) = series_id {
-        crate::handlers::model_series::verify_series_accessible(&pool, sid, user.id).await?;
+        crate::handlers::model_series::verify_series_accessible(pool, sid, user.id).await?;
     }
     let front_brake_type = create_text(&fields, "frontBrakeType");
     let rear_brake_type = create_text(&fields, "rearBrakeType");
@@ -298,17 +310,17 @@ pub async fn create_motorcycle(
     .bind(&sale_currency_code)
     .bind(&buyer_name)
     .bind(sale_odo)
-    .execute(&pool)
+    .execute(pool)
     .await?
     .last_insert_rowid();
 
     let mut motorcycle = sqlx::query_as::<_, Motorcycle>("SELECT * FROM motorcycles WHERE id = ?")
         .bind(id)
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await?;
 
     motorcycle.image = format_image_url(motorcycle.image);
-    let motorcycle = motorcycle_json(&pool, motorcycle).await?;
+    let motorcycle = motorcycle_json(pool, motorcycle).await?;
 
     tracing::info!("Motorcycle created: {} {} (ID: {})", make, model, id);
     Ok((
@@ -465,6 +477,33 @@ pub async fn update_motorcycle(
         }
     }
 
+    apply_motorcycle_update(&pool, user.id, existing, fields, image_filename).await
+}
+
+/// The motorcycle `id` if it belongs to `user_id`, else 404.
+pub(crate) async fn load_owned_motorcycle(
+    pool: &SqlitePool,
+    id: i64,
+    user_id: i64,
+) -> AppResult<Motorcycle> {
+    sqlx::query_as::<_, Motorcycle>("SELECT * FROM motorcycles WHERE id = ? AND userId = ?")
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Motorcycle not found".to_string()))
+}
+
+/// Merge already-parsed form fields into `existing` and store the result.
+/// Shared by the multipart endpoint and the MCP `update_motorcycle` tool.
+pub(crate) async fn apply_motorcycle_update(
+    pool: &SqlitePool,
+    user_id: i64,
+    existing: Motorcycle,
+    fields: FieldMap,
+    image_filename: Option<String>,
+) -> AppResult<Json<Value>> {
+    let id = existing.id;
     // Field semantics for every optional column: absent = keep, empty string =
     // clear, value = replace. Multipart can't express null, so this is the only
     // way the edit form can actually unset a field.
@@ -522,8 +561,7 @@ pub async fn update_motorcycle(
         Some(value) if value.trim().is_empty() => None, // explicit clear
         Some(value) => match value.trim().parse::<i64>() {
             Ok(sid) => {
-                crate::handlers::model_series::verify_series_accessible(&pool, sid, user.id)
-                    .await?;
+                crate::handlers::model_series::verify_series_accessible(pool, sid, user_id).await?;
                 Some(sid)
             }
             Err(_) => existing.series_id,
@@ -587,17 +625,17 @@ pub async fn update_motorcycle(
     .bind(&buyer_name)
     .bind(sale_odo)
     .bind(id)
-    .bind(user.id)
-    .execute(&pool)
+    .bind(user_id)
+    .execute(pool)
     .await?;
 
     let mut motorcycle = sqlx::query_as::<_, Motorcycle>("SELECT * FROM motorcycles WHERE id = ?")
         .bind(id)
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await?;
 
     motorcycle.image = format_image_url(motorcycle.image);
-    let motorcycle = motorcycle_json(&pool, motorcycle).await?;
+    let motorcycle = motorcycle_json(pool, motorcycle).await?;
 
     tracing::info!("Motorcycle updated ID: {}", id);
     Ok(Json(json!({ "motorcycle": motorcycle })))
