@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.30.1](https://github.com/mightea/MotoManager-Api/compare/v0.30.0...v0.30.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* hand the SQLite directory to the app user and fall back to root ([5ea69c8](https://github.com/mightea/MotoManager-Api/commit/5ea69c8687ee2772a440bfeffa44e7bbe7ba55b3))
+
 ## [0.30.0](https://github.com/mightea/MotoManager-Api/compare/v0.29.1...v0.30.0) (2026-12-20)
 
 
