@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.30.0](https://github.com/mightea/MotoManager-Api/compare/v0.29.1...v0.30.0) (2026-12-20)
+
+
+### Features
+
+* add MCP tools to manage motorcycles and previous owners ([6b76309](https://github.com/mightea/MotoManager-Api/commit/6b76309e18d9786ea686347524732ca8aa6e80c2))
+
+
+### Bug Fixes
+
+* close passkey account takeover and harden auth, uploads and runtime ([62b9059](https://github.com/mightea/MotoManager-Api/commit/62b90595ffe6967d5e31201b53ff3093f16de094))
+
 ## [0.29.1](https://github.com/mightea/MotoManager-Api/compare/v0.29.0...v0.29.1) (2026-11-18)
 
 
