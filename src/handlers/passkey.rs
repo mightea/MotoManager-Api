@@ -69,6 +69,7 @@ pub async fn register_options(
         challenge_id
     );
 
+    prune_expired_challenges(&pool).await?;
     sqlx::query!(
         "INSERT INTO challenges (id, userId, challenge, expiresAt) VALUES (?, ?, ?, ?)",
         challenge_id,
@@ -114,7 +115,7 @@ pub async fn register_verify(
         .finish_passkey_registration(&body.response, &challenge)
         .map_err(|e| {
             tracing::error!("Passkey registration verification failed: {}", e);
-            AppError::BadRequest(format!("Verification failed: {}", e))
+            AppError::BadRequest("Verification failed".to_string())
         })?;
 
     let cred_id = passkey.cred_id();
@@ -170,6 +171,16 @@ pub async fn take_challenge(
     Ok(row)
 }
 
+/// Challenges are deleted when consumed; ones never answered would otherwise
+/// pile up forever (login-options is public).
+async fn prune_expired_challenges(pool: &SqlitePool) -> AppResult<()> {
+    sqlx::query("DELETE FROM challenges WHERE expiresAt < ?")
+        .bind(Utc::now().to_rfc3339())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn login_options(
     State(pool): State<SqlitePool>,
     State(webauthn): State<Arc<Webauthn>>,
@@ -211,6 +222,7 @@ pub async fn login_options(
     let expires_at = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
     let challenge_id = Uuid::new_v4().to_string();
 
+    prune_expired_challenges(&pool).await?;
     sqlx::query!(
         "INSERT INTO challenges (id, challenge, expiresAt) VALUES (?, ?, ?)",
         challenge_id,
@@ -233,6 +245,24 @@ pub struct LoginVerifyRequest {
     pub response: PublicKeyCredential,
 }
 
+/// The `authenticators.id` key (standard base64) of the credential whose
+/// signature was verified. Rejects a response whose `id` does not name that same
+/// credential, so the unverified `id` string can never select another account.
+pub fn verified_authenticator_id(
+    response: &PublicKeyCredential,
+    verified_cred_id: &[u8],
+) -> AppResult<String> {
+    use base64::Engine as _;
+    let claimed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(response.id.trim_end_matches('='))
+        .map_err(|_| AppError::BadRequest("Invalid credential ID encoding".to_string()))?;
+    if claimed != verified_cred_id || response.raw_id.as_slice() != verified_cred_id {
+        tracing::warn!("Passkey login rejected: credential id does not match rawId");
+        return Err(AppError::Unauthorized);
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(verified_cred_id))
+}
+
 pub async fn login_verify(
     State(pool): State<SqlitePool>,
     State(webauthn): State<Arc<Webauthn>>,
@@ -245,15 +275,17 @@ pub async fn login_verify(
     let challenge: PasskeyAuthentication = serde_json::from_str(&challenge_row.challenge)
         .map_err(|e| AppError::Internal(format!("Failed to parse challenge JSON: {}", e)))?;
 
-    // Identify the credential from the response
-    let cred_id_bytes = base64::Engine::decode(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        &body.response.id,
-    )
-    .map_err(|e| AppError::BadRequest(format!("Invalid credential ID encoding: {}", e)))?;
-
-    let auth_id =
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &cred_id_bytes);
+    // Verify first, then pick the account by the credential the library
+    // actually checked the signature against (`rawId`). The separate,
+    // client-supplied `id` string must never choose the user: an attacker could
+    // sign with their own passkey and name a victim's credential there.
+    let auth_result = webauthn
+        .finish_passkey_authentication(&body.response, &challenge)
+        .map_err(|e| {
+            tracing::error!("Passkey login verification failed: {}", e);
+            AppError::BadRequest("Verification failed".to_string())
+        })?;
+    let auth_id = verified_authenticator_id(&body.response, auth_result.cred_id().as_slice())?;
 
     let auth_row = sqlx::query_as::<_, Authenticator>("SELECT * FROM authenticators WHERE id = ?")
         .bind(&auth_id)
@@ -262,13 +294,6 @@ pub async fn login_verify(
         .ok_or_else(|| {
             tracing::error!("No authenticator found for ID: {}", auth_id);
             AppError::Unauthorized
-        })?;
-
-    let auth_result = webauthn
-        .finish_passkey_authentication(&body.response, &challenge)
-        .map_err(|e| {
-            tracing::error!("Passkey login verification failed: {}", e);
-            AppError::BadRequest(format!("Verification failed: {}", e))
         })?;
 
     let mut passkey: Passkey = serde_json::from_slice(&auth_row.public_key)

@@ -684,6 +684,21 @@ pub async fn delete_model_series(
                 "Model series is still referenced by parts or motorcycles".to_string(),
             ));
         }
+        // Torque specs other users shared into the catalog cascade with the
+        // node; only an admin may remove someone else's contribution.
+        let foreign_specs: i64 = sqlx::query(
+            "SELECT COUNT(*) as cnt FROM modelSeriesTorqueSpecs WHERE seriesId = ? AND userId != ?",
+        )
+        .bind(id)
+        .bind(user.id)
+        .fetch_one(&pool)
+        .await?
+        .get("cnt");
+        if foreign_specs > 0 && user.role != "admin" {
+            return Err(AppError::BadRequest(
+                "Model series holds torque specs shared by other users".to_string(),
+            ));
+        }
     }
 
     // Leaves first: the self-referencing parentId FK forbids removing a parent

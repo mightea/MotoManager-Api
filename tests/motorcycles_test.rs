@@ -1473,3 +1473,47 @@ async fn test_sale_odo_validation_and_latest_odo() {
     assert_eq!(m["saleOdo"], 2500);
     assert_eq!(m["latestOdo"], 2500);
 }
+
+// Regression: `?width=` on a tall, thin image used to *enlarge* it keeping the
+// aspect ratio (1×8000 → 2048×16 384 000), so one tiny upload plus one public
+// GET could exhaust the server's memory. Resizing must only ever shrink.
+#[tokio::test]
+async fn image_resize_never_enlarges_a_thin_image() {
+    let (app, _pool, _token) = setup_test_app().await;
+    tokio::fs::create_dir_all("./test_data/images")
+        .await
+        .unwrap();
+    tokio::fs::create_dir_all("./cache/resized").await.unwrap();
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::GrayImage::new(1, 8000)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    tokio::fs::write("./test_data/images/thin_resize_test.png", png.into_inner())
+        .await
+        .unwrap();
+    let _ = tokio::fs::remove_file("./cache/resized/thin_resize_test_2048x0.png").await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/images/thin_resize_test.png?width=2048")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let out = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((out.width(), out.height()), (1, 2048));
+
+    let _ = tokio::fs::remove_file("./test_data/images/thin_resize_test.png").await;
+    let _ = tokio::fs::remove_file("./cache/resized/thin_resize_test_2048x0.png").await;
+}

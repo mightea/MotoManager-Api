@@ -241,3 +241,61 @@ async fn impersonation_guards_and_limits() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn administrators_cannot_be_impersonated() {
+    let (app, pool, admin_token, _) = setup_test_app().await;
+    let other_admin = sqlx::query(
+        "INSERT INTO users (email, username, name, passwordHash, role) VALUES ('b@x.ch', 'bob', 'Bob', 'x', 'admin')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+
+    let (status, _) = impersonate(&app, &admin_token, other_admin).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn password_change_logs_out_other_sessions() {
+    let (app, pool, _, user_token) = setup_test_app().await;
+    let other_device = create_session(&pool, 2).await.unwrap();
+
+    let (status, _) = request(
+        &app,
+        Method::POST,
+        "/api/settings/change-password",
+        &user_token,
+        Some(json!({
+            "currentPassword": "password123",
+            "newPassword": "new-password-456",
+            "confirmPassword": "new-password-456",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = request(&app, Method::GET, "/api/auth/me", &other_device, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = request(&app, Method::GET, "/api/auth/me", &user_token, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn admin_password_reset_logs_the_user_out() {
+    let (app, _, admin_token, user_token) = setup_test_app().await;
+
+    let (status, _) = request(
+        &app,
+        Method::PUT,
+        "/api/admin/users/2",
+        &admin_token,
+        Some(json!({ "password": "reset-password-789" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = request(&app, Method::GET, "/api/auth/me", &user_token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

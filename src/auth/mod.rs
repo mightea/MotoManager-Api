@@ -127,6 +127,9 @@ where
         if auth_user.0.role != "admin" {
             return Err(AppError::Forbidden);
         }
+        // Admin powers (user management, backups, impersonation) are never
+        // exercised through someone else's support session.
+        NotImpersonated::from_request_parts(parts, state).await?;
         Ok(AdminUser(auth_user.0))
     }
 }

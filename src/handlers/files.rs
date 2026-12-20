@@ -16,6 +16,23 @@ use crate::handlers::documents::{authorize_doc_file, DocFileKind};
 /// amplification DoS) and flooding the resize cache with arbitrary sizes.
 const MAX_IMAGE_DIMENSION: u32 = 2048;
 
+/// Requested sizes are rounded up to a multiple of this, so one image has at
+/// most 128 cached widths/heights instead of 2048 (the route is public, and each
+/// new size is a full decode plus a cache file).
+const SIZE_STEP: u32 = 16;
+
+static RESIZE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn bucket(requested: u32) -> u32 {
+    if requested == 0 {
+        return 0;
+    }
+    requested
+        .div_ceil(SIZE_STEP)
+        .saturating_mul(SIZE_STEP)
+        .min(MAX_IMAGE_DIMENSION)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ImageQuery {
     pub width: Option<u32>,
@@ -37,8 +54,8 @@ pub async fn serve_image(
             if query.width.is_some() || query.height.is_some() {
                 // Clamp to a sane maximum to prevent memory-amplification via huge
                 // dimensions and cache flooding.
-                let w = query.width.unwrap_or(0).min(MAX_IMAGE_DIMENSION);
-                let h = query.height.unwrap_or(0).min(MAX_IMAGE_DIMENSION);
+                let w = bucket(query.width.unwrap_or(0));
+                let h = bucket(query.height.unwrap_or(0));
 
                 let format = if filename.to_lowercase().ends_with(".webp") {
                     image::ImageFormat::WebP
@@ -80,6 +97,7 @@ pub async fn serve_image(
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, content_type)
                         .header(header::CACHE_CONTROL, "public, max-age=31536000")
+                        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                         .body(Body::from(cached_data))
                         .unwrap()
                         .into_response();
@@ -88,6 +106,9 @@ pub async fn serve_image(
                 // Decode + Lanczos3 resize is CPU-heavy; keep it off the async workers.
                 // Clone the source bytes: the error fallback below still needs them.
                 let data_for_resize = data.clone();
+                // At most a couple of decodes at once: each may take up to
+                // `image_limits::MAX_DECODE_ALLOC`, and this route is public.
+                let _permit = RESIZE_SLOTS.acquire().await;
                 let resize_result = tokio::task::spawn_blocking(move || {
                     resize_image(&data_for_resize, w, h, format)
                 })
@@ -117,6 +138,7 @@ pub async fn serve_image(
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, content_type)
                             .header(header::CACHE_CONTROL, "public, max-age=31536000")
+                            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                             .body(Body::from(resized))
                             .unwrap();
                         response.into_response()
@@ -246,6 +268,7 @@ fn serve_raw(data: Vec<u8>, filename: &str) -> impl IntoResponse {
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "public, max-age=31536000")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from(data))
         .unwrap()
 }
@@ -256,22 +279,5 @@ fn resize_image(
     height: u32,
     format: image::ImageFormat,
 ) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(data).map_err(|e| format!("Failed to load image: {}", e))?;
-
-    let resized = if width > 0 && height > 0 {
-        img.resize(width, height, image::imageops::FilterType::Lanczos3)
-    } else if width > 0 {
-        img.resize(width, u32::MAX, image::imageops::FilterType::Lanczos3)
-    } else if height > 0 {
-        img.resize(u32::MAX, height, image::imageops::FilterType::Lanczos3)
-    } else {
-        img
-    };
-
-    let mut buf = std::io::Cursor::new(Vec::new());
-    resized
-        .write_to(&mut buf, format)
-        .map_err(|e| format!("Failed to encode image: {}", e))?;
-
-    Ok(buf.into_inner())
+    crate::image_limits::resize_bounded(data, width, height, MAX_IMAGE_DIMENSION, format)
 }

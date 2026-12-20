@@ -69,13 +69,28 @@ ARG TARGETARCH
 # bash with pipefail so a failed download can't be masked by tar's exit code
 # (set -o pipefail needs bash — the default /bin/sh is dash and lacks it).
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN set -o pipefail && \
-    PDFIUM_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) && \
-    curl -fsSL "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-${PDFIUM_ARCH}.tgz" \
-    | tar -xz -C /usr/local/lib/ --strip-components=1 lib/libpdfium.so
+# Pinned release + sha256: pdfium is native code parsing untrusted uploads, so a
+# changed upstream "latest" must never slip in silently. To bump: take the tag
+# and the two asset digests from the release page (gh api
+# repos/bblanchon/pdfium-binaries/releases/latest).
+ARG PDFIUM_RELEASE=chromium/8218
+ARG PDFIUM_SHA256_X64=56a043d7a70a28d990a6dad6a72c84f7587d41c5ed763c830da58e06e3fcbc3b
+ARG PDFIUM_SHA256_ARM64=5acb4dcb2110d5e9fbaea2c8ce2b604418e3ad3a2ca56802a880ae47856d3f4a
+RUN PDFIUM_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) && \
+    PDFIUM_SHA256=$([ "$PDFIUM_ARCH" = "arm64" ] && echo "$PDFIUM_SHA256_ARM64" || echo "$PDFIUM_SHA256_X64") && \
+    curl -fsSL -o /tmp/pdfium.tgz "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/pdfium-linux-${PDFIUM_ARCH}.tgz" && \
+    echo "${PDFIUM_SHA256}  /tmp/pdfium.tgz" | sha256sum -c - && \
+    tar -xz -C /usr/local/lib/ --strip-components=1 -f /tmp/pdfium.tgz lib/libpdfium.so && \
+    rm /tmp/pdfium.tgz
 
 # Ensure the library path includes /usr/local/lib
 ENV LD_LIBRARY_PATH=/usr/local/lib
+
+# Unprivileged runtime user. pdfium and tesseract parse attacker-supplied files;
+# a memory-safety bug there must not run as root.
+RUN groupadd -r -g 10001 app && useradd -r -u 10001 -g app -d /app -s /usr/sbin/nologin app && \
+    mkdir -p /app/data /app/cache && chown app:app /app/data /app/cache
+COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 
 # Copy the binary from the builder
 COPY --from=builder /app/target/release/moto-manager-api /app/moto-manager-api
@@ -109,5 +124,7 @@ VOLUME ["/app/data", "/app/cache"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
     CMD curl -fsS http://localhost:${PORT:-3001}/api/health || exit 1
 
-# Run the application
+# Run the application. The entrypoint starts as root only to hand volumes that
+# older (root-run) containers created over to the `app` user, then drops to it.
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["/app/moto-manager-api"]

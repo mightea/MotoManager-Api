@@ -79,3 +79,53 @@ async fn challenges_are_bound_to_their_user() {
     assert!(take_challenge(&pool, "reg", Some(user_id)).await.is_ok());
     assert!(take_challenge(&pool, "login", None).await.is_ok());
 }
+
+// Regression: login_verify used to choose the account from the client-supplied
+// `id` string while the signature was checked against `rawId`, so an attacker
+// could sign with their own passkey and log in as any other user.
+mod credential_binding {
+    use moto_manager_api::{error::AppError, handlers::passkey::verified_authenticator_id};
+    use webauthn_rs::prelude::PublicKeyCredential;
+
+    fn credential(id: &str, raw_id: &str) -> PublicKeyCredential {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "rawId": raw_id,
+            "response": {
+                "authenticatorData": "AA",
+                "clientDataJSON": "AA",
+                "signature": "AA",
+                "userHandle": null
+            },
+            "type": "public-key"
+        }))
+        .unwrap()
+    }
+
+    const ATTACKER: &[u8] = b"attacker-credential";
+    const VICTIM: &[u8] = b"victim-credential";
+
+    fn b64url(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    #[test]
+    fn id_naming_another_credential_is_rejected() {
+        let forged = credential(&b64url(VICTIM), &b64url(ATTACKER));
+        let err = verified_authenticator_id(&forged, ATTACKER).unwrap_err();
+        assert!(matches!(err, AppError::Unauthorized), "got {err:?}");
+    }
+
+    #[test]
+    fn matching_credential_maps_to_its_standard_base64_key() {
+        use base64::Engine as _;
+        let honest = credential(&b64url(ATTACKER), &b64url(ATTACKER));
+        assert_eq!(
+            verified_authenticator_id(&honest, ATTACKER).unwrap(),
+            base64::engine::general_purpose::STANDARD.encode(ATTACKER)
+        );
+        // A verified credential that differs from rawId is refused too.
+        assert!(verified_authenticator_id(&honest, VICTIM).is_err());
+    }
+}

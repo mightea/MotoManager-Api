@@ -370,11 +370,22 @@ fn is_supported_image(data: &[u8]) -> bool {
     )
 }
 
+const MAX_INVOICE_PAGES: usize = 30;
+
 fn extract_pdf_text(data: &[u8]) -> AppResult<String> {
     let pdfium = crate::pdfium_lib::shared_pdfium().map_err(AppError::Image)?;
     let document = pdfium
         .load_pdf_from_byte_slice(data, None)
         .map_err(|e| AppError::BadRequest(format!("PDF konnte nicht gelesen werden: {:?}", e)))?;
+
+    // Invoices are a few pages. Text extraction holds pdfium's process-wide
+    // lock, so an upload with thousands of pages would stall every other PDF
+    // user (previews, other imports) for as long as it runs.
+    if document.pages().len() as usize > MAX_INVOICE_PAGES {
+        return Err(AppError::BadRequest(format!(
+            "PDF hat zu viele Seiten (maximal {MAX_INVOICE_PAGES})"
+        )));
+    }
 
     let mut text = String::new();
     for page in document.pages().iter() {

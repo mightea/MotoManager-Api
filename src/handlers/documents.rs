@@ -274,7 +274,7 @@ fn generate_pdf_preview(config: &Config, data: &[u8], uuid: &str) -> AppResult<S
 
 fn generate_image_preview(config: &Config, data: &[u8], uuid: &str) -> AppResult<String> {
     let data = data.to_vec();
-    let img = image::load_from_memory(&data)
+    let img = crate::image_limits::decode(&data)
         .map_err(|e| AppError::Image(format!("Failed to load image: {}", e)))?;
 
     let thumbnail = img.thumbnail(400, 400);
@@ -309,9 +309,15 @@ pub async fn list_documents(
         .fetch_all(&pool)
         .await?;
 
+    // Only links of documents this user can see: another user's private
+    // document must not show up, not even as an id in the assignment list.
+    let visible: std::collections::HashSet<i64> = rows.iter().map(|d| d.id).collect();
     let mut ids_by_doc: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
     let mut assignments = Vec::new();
-    for r in assignments_rows {
+    for r in assignments_rows
+        .into_iter()
+        .filter(|r| visible.contains(&r.documentId))
+    {
         ids_by_doc
             .entry(r.documentId)
             .or_default()

@@ -37,6 +37,16 @@ pub struct RegisterRequest {
     pub confirm_password: String,
 }
 
+/// A real Argon2id hash (same parameters as stored ones) to verify against when
+/// the login identifier matches no user.
+fn dummy_password_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        crate::auth::password::hash_password("timing-equaliser-not-a-password")
+            .expect("hashing a constant cannot fail")
+    })
+}
+
 pub async fn login(
     State(pool): State<SqlitePool>,
     Json(body): Json<LoginRequest>,
@@ -44,7 +54,7 @@ pub async fn login(
     // Autofill and keyboard suggestions on iOS can leave invisible leading or
     // trailing whitespace; the webapp already trims before sending.
     let identifier = body.identifier.trim();
-    tracing::info!("Login attempt for identifier: {}", identifier);
+    tracing::debug!("Login attempt");
     let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE ? IN (email, username)")
         .bind(identifier)
         .fetch_optional(&pool)
@@ -53,10 +63,10 @@ pub async fn login(
     let user = match user {
         Some(u) => u,
         None => {
-            tracing::warn!(
-                "Login failed: user not found for identifier: {:?}",
-                identifier
-            );
+            // Pay the same Argon2 cost as a wrong password, so response time
+            // doesn't reveal which emails/usernames have an account.
+            let _ = verify_password(&body.password, dummy_password_hash());
+            tracing::warn!("Login failed: unknown identifier");
             return Err(AppError::Unauthorized);
         }
     };

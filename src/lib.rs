@@ -5,6 +5,7 @@ pub mod currency_rates;
 pub mod error;
 pub mod fleet_analysis;
 pub mod handlers;
+pub mod image_limits;
 pub mod map_analysis;
 pub mod markup;
 pub mod mcp;
@@ -12,6 +13,7 @@ pub mod models;
 pub mod oauth;
 pub mod ocr;
 pub mod pdfium_lib;
+pub mod rate_limit;
 
 use axum::{
     extract::DefaultBodyLimit,
@@ -22,9 +24,7 @@ use axum::{
 use serde_json::json;
 use sqlx::SqlitePool;
 use std::sync::Arc;
-use tower_governor::{
-    governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor, GovernorLayer,
-};
+use tower_governor::{governor::GovernorConfigBuilder, GovernorLayer};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use webauthn_rs::Webauthn;
 
@@ -107,10 +107,6 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/api/auth/passkey/register-options",
             get(handlers::passkey::register_options),
-        )
-        .route(
-            "/api/auth/passkey/login-options",
-            get(handlers::passkey::login_options),
         )
         .route(
             "/api/motorcycles",
@@ -428,14 +424,14 @@ pub fn build_app(state: AppState) -> Router {
 
     // Rate-limit the credential-guessing endpoints (login, register, passkey
     // verification). Argon2id already slows each guess; this caps flood attempts
-    // per client IP. `SmartIpKeyExtractor` honours `X-Forwarded-For`/`Forwarded`
-    // for the reverse-proxy deployment, falling back to the peer IP (which
-    // requires `ConnectInfo`, wired up in `main`).
+    // per client IP; see `rate_limit` for how the IP is found behind the proxy
+    // without trusting a client-written `X-Forwarded-For` (needs `ConnectInfo`,
+    // wired up in `main`).
     let governor_conf = Arc::new(
         GovernorConfigBuilder::default()
             .per_second(2)
             .burst_size(15)
-            .key_extractor(SmartIpKeyExtractor)
+            .key_extractor(rate_limit::ProxyAwareIpKeyExtractor)
             .finish()
             .expect("valid governor config"),
     );
@@ -449,6 +445,11 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/api/auth/passkey/login-verify",
             post(handlers::passkey::login_verify),
+        )
+        // Unauthenticated and writes a challenge row per call.
+        .route(
+            "/api/auth/passkey/login-options",
+            get(handlers::passkey::login_options),
         )
         .merge(oauth::public_routes())
         .layer(GovernorLayer::new(governor_conf));

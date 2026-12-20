@@ -63,6 +63,13 @@ pub struct CreateUserRequest {
     pub role: Option<String>,
 }
 
+fn validate_role(role: &str) -> AppResult<()> {
+    match role {
+        "user" | "admin" => Ok(()),
+        _ => Err(AppError::BadRequest(format!("Unknown role: {role}"))),
+    }
+}
+
 pub async fn create_user(
     State(pool): State<SqlitePool>,
     AdminUser(admin): AdminUser,
@@ -92,6 +99,7 @@ pub async fn create_user(
     let password_hash = hash_password(&body.password)?;
     let now = Utc::now().to_rfc3339();
     let role = body.role.unwrap_or_else(|| "user".to_string());
+    validate_role(&role)?;
 
     let user_id = sqlx::query(
         "INSERT INTO users (email, username, name, passwordHash, role, createdAt, updatedAt) \
@@ -160,8 +168,10 @@ pub async fn update_user(
     let username = body.username.unwrap_or(existing.username);
     let name = body.name.unwrap_or(existing.name);
     let role = body.role.unwrap_or(existing.role);
+    validate_role(&role)?;
     let now = Utc::now().to_rfc3339();
 
+    let password_reset = body.password.is_some();
     let password_hash = if let Some(new_pw) = body.password {
         hash_password(&new_pw)?
     } else {
@@ -180,6 +190,12 @@ pub async fn update_user(
         .bind(uid)
         .fetch_one(&pool)
         .await?;
+
+    // A password reset is how an admin locks out whoever has the old one:
+    // existing logins must not survive it.
+    if password_reset {
+        crate::auth::session::revoke_sessions(&pool, uid, None).await?;
+    }
 
     tracing::info!("User updated by admin ID: {}", uid);
     Ok(Json(json!({ "user": PublicUser::from(user) })))
@@ -226,6 +242,14 @@ pub async fn impersonate_user(
         .fetch_optional(&pool)
         .await?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+    // Support mode is for helping users. Acting as another admin would hand over
+    // that admin's powers with every action logged under their name.
+    if target.role == "admin" {
+        return Err(AppError::BadRequest(
+            "Administrators cannot be impersonated".to_string(),
+        ));
+    }
 
     let token = create_impersonation_session(&pool, target.id, admin.id).await?;
     tracing::info!(
@@ -338,7 +362,7 @@ pub async fn regenerate_previews(
 
                 // Decode + thumbnail + encode off the async worker.
                 let generated = tokio::task::spawn_blocking(move || {
-                    let Ok(img) = image::load_from_memory(&file_data) else {
+                    let Ok(img) = crate::image_limits::decode(&file_data) else {
                         return false;
                     };
                     img.thumbnail(400, 400)
@@ -383,7 +407,7 @@ async fn regenerate_doc_preview(
 }
 
 fn generate_image_preview_internal(config: &Config, data: &[u8], uuid: &str) -> AppResult<String> {
-    let img = image::load_from_memory(data)
+    let img = crate::image_limits::decode(data)
         .map_err(|e| AppError::Image(format!("Failed to load image: {}", e)))?;
 
     let thumbnail = img.thumbnail(400, 400);

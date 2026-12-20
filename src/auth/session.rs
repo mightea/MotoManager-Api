@@ -70,7 +70,30 @@ pub async fn create_session(pool: &SqlitePool, user_id: i64) -> AppResult<String
     .execute(pool)
     .await?;
 
+    // Expired rows are never read again; drop them while we're here so the
+    // table (and every backup) doesn't grow forever.
+    sqlx::query("DELETE FROM sessions WHERE expiresAt < ?")
+        .bind(&created_at)
+        .execute(pool)
+        .await?;
+
     Ok(token)
+}
+
+/// End every session of `user_id` except the one whose raw token is `keep`
+/// (the caller's own, after a password change). `None` ends all of them.
+pub async fn revoke_sessions(
+    pool: &SqlitePool,
+    user_id: i64,
+    keep: Option<&str>,
+) -> AppResult<u64> {
+    let keep_hash = keep.map(hash_session_token).unwrap_or_default();
+    let result = sqlx::query("DELETE FROM sessions WHERE userId = ? AND token != ?")
+        .bind(user_id)
+        .bind(keep_hash)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
 }
 
 /// Create a short-lived session acting as `user_id`, recording the admin who

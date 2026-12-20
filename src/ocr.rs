@@ -14,7 +14,7 @@
 
 use std::{path::PathBuf, process::Stdio, sync::OnceLock, time::Duration};
 
-use image::{DynamicImage, GrayImage, ImageDecoder, ImageReader};
+use image::{DynamicImage, GrayImage, ImageDecoder};
 use pdfium_render::prelude::*;
 
 /// Render resolution for PDF pages: Tesseract's sweet spot for body text.
@@ -73,8 +73,7 @@ pub fn render_pdf_pages(data: &[u8]) -> Result<Vec<OcrPage>, OcrError> {
 /// orientation phones write instead of rotating pixels. Blocking.
 pub fn decode_image(data: &[u8]) -> Result<OcrPage, OcrError> {
     let bad = |e: image::ImageError| OcrError::BadInput(format!("Bild nicht lesbar: {}", e));
-    let mut decoder = ImageReader::new(std::io::Cursor::new(data))
-        .with_guessed_format()
+    let mut decoder = crate::image_limits::reader(data)
         .map_err(|e| OcrError::BadInput(format!("Bild nicht lesbar: {}", e)))?
         .into_decoder()
         .map_err(bad)?;
@@ -84,16 +83,21 @@ pub fn decode_image(data: &[u8]) -> Result<OcrPage, OcrError> {
     Ok(prepare(image))
 }
 
+/// Tallest page OCR will scale to (about four A4 pages at the target width).
+/// Without it a 1×60000 image scaled to width 2480 asked for ~370 GB.
+const MAX_PAGE_HEIGHT: u32 = 14_000;
+
 fn prepare(image: DynamicImage) -> OcrPage {
     let mut gray = image.into_luma8();
-    if !(MIN_PAGE_WIDTH..=MAX_PAGE_WIDTH).contains(&gray.width()) {
-        let height = (gray.height() as u64 * TARGET_PAGE_WIDTH as u64 / gray.width() as u64) as u32;
-        gray = image::imageops::resize(
-            &gray,
+    if !(MIN_PAGE_WIDTH..=MAX_PAGE_WIDTH).contains(&gray.width()) || gray.height() > MAX_PAGE_HEIGHT
+    {
+        let (width, height) = crate::image_limits::scale_to_width(
+            gray.width(),
+            gray.height(),
             TARGET_PAGE_WIDTH,
-            height.max(1),
-            image::imageops::FilterType::Triangle,
+            MAX_PAGE_HEIGHT,
         );
+        gray = image::imageops::resize(&gray, width, height, image::imageops::FilterType::Triangle);
     }
     OcrPage {
         dpi: (gray.width() as f32 / A4_WIDTH_INCHES).round() as u32,

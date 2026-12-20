@@ -234,6 +234,7 @@ pub async fn change_password(
     State(pool): State<SqlitePool>,
     AuthUser(user): AuthUser,
     _guard: NotImpersonated,
+    headers: axum::http::HeaderMap,
     Json(body): Json<ChangePasswordRequest>,
 ) -> AppResult<Json<Value>> {
     if body.new_password != body.confirm_password {
@@ -263,6 +264,11 @@ pub async fn change_password(
     )
     .execute(&pool)
     .await?;
+
+    // Log out every other device: a stolen session must not outlive the
+    // password change that was meant to lock its holder out.
+    let current = crate::auth::extract_bearer_token(&headers);
+    crate::auth::session::revoke_sessions(&pool, user.id, current.as_deref()).await?;
 
     Ok(Json(json!({ "message": "Password changed successfully" })))
 }
