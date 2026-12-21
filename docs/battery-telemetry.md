@@ -1,0 +1,89 @@
+# Battery telemetry (moto-monitor)
+
+A moto-monitor board on the bike broadcasts battery values over Bluetooth
+(BTHome v2). It cannot reach the server itself, so a **relay** that hears it
+posts the decoded values here. Web and iOS read them back per motorcycle.
+
+Relays:
+
+| Relay | Credential | Status |
+|---|---|---|
+| Home Assistant (`docs/home-assistant/motomanager_battery.yaml`) | telemetry token | available |
+| iOS app | session | planned |
+| ESP32 gateway | telemetry token | planned |
+
+## Telemetry tokens
+
+`mmt_` + 48 hex characters, created under `POST /api/settings/telemetry-tokens`
+(`{ "name": "Home Assistant" }`; the secret is in that response only),
+listed with `GET`, revoked with `DELETE /api/settings/telemetry-tokens/{id}`.
+
+A telemetry token is accepted by `POST /api/telemetry/battery` and nowhere
+else: it cannot read anything, is not a session and does not work on `/mcp`.
+
+## `POST /api/telemetry/battery`
+
+`Authorization: Bearer <telemetry token or session token>`. At most 500
+readings per request; rate-limited per client address (burst 120, then 1/s).
+
+```json
+{
+  "readings": [
+    {
+      "monitor": "AA:BB:CC:DD:EE:FF",
+      "name": "moto-monitor A941",
+      "recordedAt": "2026-12-20T09:00:00Z",
+      "voltage": 12.72,
+      "stateOfCharge": 91,
+      "temperature": 8.8,
+      "crankMinimum": 10.2,
+      "isRunning": false,
+      "isCharging": false,
+      "isLow": false,
+      "isCold": false,
+      "isOvervoltage": false,
+      "rssi": -71,
+      "firmwareVersion": "0.2.8",
+      "source": "homeAssistant"
+    }
+  ]
+}
+```
+
+- Only `monitor` is required. It is the id the relay knows the board by: its
+  Bluetooth address (compared upper-case), or any name up to 64 characters.
+- A reading with `voltage: null` (board unavailable) is skipped, not an error.
+- `recordedAt` defaults to now; a time more than 10 minutes ahead is set to now.
+- `crankMinimum` 0 means "no crank yet" and is stored as null.
+- `source`: `homeAssistant`, `ios`, `gateway` or `other` (default).
+- The same `monitor` + `recordedAt` again is ignored, so retries are safe.
+- A monitor that is not known yet is created without a motorcycle.
+
+Response: `{ "accepted": 1, "duplicates": 0, "skipped": 0 }`. Values out of
+range give 400 for the whole request.
+
+How often to post is the relay's choice. Suggested: every 15 minutes, and at
+once when a flag or the crank minimum changes.
+
+### Events
+
+When a reading is newer than everything stored for the monitor, it is
+compared with the previous one:
+
+| Event | When |
+|---|---|
+| `crank` (with `voltage`) | `crankMinimum` changed |
+| `rideStart` / `rideEnd` | `isRunning` changed |
+| `chargeStart` / `chargeEnd` | "charging while not running" changed |
+
+## Reading
+
+- `GET /api/battery-monitors`: all monitors of the user, each with `latest`.
+- `PUT /api/battery-monitors/{id}`: `motorcycleId` (null = unassigned), `name`,
+  `batteryType` (`leadAcid`, `agm`, `lifepo4`); only the keys sent change.
+- `DELETE /api/battery-monitors/{id}`: the monitor and its history.
+- `GET /api/motorcycles/{id}/battery?days=30` (1 to 730):
+  `{ monitor, latest, days, readings, events }`. `readings` are averaged into
+  about 600 buckets (`voltage`, `voltageMin`, `voltageMax`, `stateOfCharge`,
+  `temperature`, `isRunning`, `isCharging`); `events` newest first, at most 200.
+  `monitor` is null for a bike without one.

@@ -1,0 +1,93 @@
+# Home Assistant package: relays a moto-monitor board to MotoManager.
+#
+# 1. In the MotoManager webapp: Settings -> Batteriemonitore -> create a relay token.
+# 2. In secrets.yaml:
+#      motomanager_telemetry_url: "https://moto-api.example.com/api/telemetry/battery"
+#      motomanager_telemetry_auth: "Bearer mmt_..."
+# 3. Copy this file to config/packages/ (configuration.yaml needs
+#    `homeassistant: packages: !include_dir_named packages`), set the entity
+#    ids under `variables` to those of your BTHome device, restart.
+# 4. The board appears in the webapp as a new monitor; assign it to a bike.
+#
+# It posts every 15 minutes, and at once when a flag or the crank minimum
+# changes. Nothing is sent while the board is out of range.
+
+rest_command:
+  motomanager_battery:
+    url: !secret motomanager_telemetry_url
+    method: post
+    content_type: "application/json"
+    headers:
+      Authorization: !secret motomanager_telemetry_auth
+    timeout: 20
+    payload: >-
+      {% macro flag(entity) -%}
+      {{ (states(entity) == 'on') | tojson if states(entity) in ['on', 'off'] else 'null' }}
+      {%- endmacro %}
+      {"readings": [{
+        "monitor": {{ monitor | tojson }},
+        "name": {{ name | tojson }},
+        "source": "homeAssistant",
+        "recordedAt": {{ utcnow().isoformat(timespec='seconds') | tojson }},
+        "voltage": {{ states(voltage) | float(none) | tojson }},
+        "stateOfCharge": {{ states(state_of_charge) | float(none) | tojson }},
+        "temperature": {{ states(temperature) | float(none) | tojson }},
+        "crankMinimum": {{ states(crank_minimum) | float(none) | tojson }},
+        "rssi": {{ states(rssi) | float(none) | tojson }},
+        "isRunning": {{ flag(running) }},
+        "isCharging": {{ flag(charging) }},
+        "isLow": {{ flag(low) }},
+        "isCold": {{ flag(cold) }},
+        "isOvervoltage": {{ flag(safety) }}
+      }]}
+
+automation:
+  - id: motomanager_battery_relay
+    alias: "MotoManager: Batteriemonitor weiterleiten"
+    mode: queued
+    max: 5
+    variables:
+      # The board's Bluetooth address (Settings -> Devices -> the BTHome device).
+      monitor: "AA:BB:CC:DD:EE:FF"
+      name: "moto-monitor"
+      voltage: sensor.moto_monitor_battery_voltage
+      state_of_charge: sensor.moto_monitor_battery
+      temperature: sensor.moto_monitor_temperature
+      crank_minimum: sensor.moto_monitor_crank_minimum_voltage
+      rssi: sensor.moto_monitor_signal_strength
+      running: binary_sensor.moto_monitor_running
+      charging: binary_sensor.moto_monitor_charging
+      low: binary_sensor.moto_monitor_battery_low
+      cold: binary_sensor.moto_monitor_cold
+      safety: binary_sensor.moto_monitor_safety
+    trigger:
+      - platform: time_pattern
+        minutes: "/15"
+      # Repeat the entity ids from `variables` here: triggers cannot use them.
+      - platform: state
+        entity_id:
+          - binary_sensor.moto_monitor_running
+          - binary_sensor.moto_monitor_charging
+          - binary_sensor.moto_monitor_battery_low
+          - binary_sensor.moto_monitor_cold
+          - binary_sensor.moto_monitor_safety
+          - sensor.moto_monitor_crank_minimum_voltage
+        not_to: ["unavailable", "unknown"]
+    condition:
+      - condition: template
+        value_template: "{{ states(voltage) | float(none) is not none }}"
+    action:
+      - action: rest_command.motomanager_battery
+        data:
+          monitor: "{{ monitor }}"
+          name: "{{ name }}"
+          voltage: "{{ voltage }}"
+          state_of_charge: "{{ state_of_charge }}"
+          temperature: "{{ temperature }}"
+          crank_minimum: "{{ crank_minimum }}"
+          rssi: "{{ rssi }}"
+          running: "{{ running }}"
+          charging: "{{ charging }}"
+          low: "{{ low }}"
+          cold: "{{ cold }}"
+          safety: "{{ safety }}"

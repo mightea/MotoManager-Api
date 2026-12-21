@@ -1,0 +1,513 @@
+use axum::{
+    body::Body,
+    http::{header, Method, Request, StatusCode},
+};
+use moto_manager_api::{
+    auth::{password::hash_password, session::create_session},
+    build_app,
+    config::Config,
+    AppState,
+};
+use serde_json::{json, Value};
+use sqlx::sqlite::SqlitePoolOptions;
+use tower::ServiceExt;
+
+async fn setup_test_app() -> (axum::Router, String, i64, sqlx::SqlitePool) {
+    let pool = SqlitePoolOptions::new()
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+    let config = Config {
+        database_url: "sqlite::memory:".to_string(),
+        port: 3001,
+        rp_id: "localhost".to_string(),
+        rp_name: "Test".to_string(),
+        origin: "http://localhost:5173".to_string(),
+        enable_registration: true,
+        app_version: "test".to_string(),
+        data_dir: "./test_data".to_string(),
+        cache_dir: "./cache".to_string(),
+        llm_base_url: None,
+        llm_model: "test".to_string(),
+        llm_api_key: "test".to_string(),
+        backup_enabled: false,
+        backup_interval_hours: 24,
+        backup_keep: 14,
+        frontend_version: None,
+        mcp_allowed_hosts: Vec::new(),
+        public_url: "http://localhost:3001".to_string(),
+    };
+
+    let rp_origin = url::Url::parse("http://localhost:5173").unwrap();
+    let webauthn = std::sync::Arc::new(
+        webauthn_rs::WebauthnBuilder::new("localhost", &rp_origin)
+            .unwrap()
+            .build()
+            .unwrap(),
+    );
+    let state = AppState {
+        pool: pool.clone(),
+        config,
+        webauthn,
+        backup_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+    };
+
+    let user_id = sqlx::query(
+        "INSERT INTO users (email, username, name, passwordHash, role) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind("owner@example.com")
+    .bind("owner")
+    .bind("Owner")
+    .bind(hash_password("password123").unwrap())
+    .bind("user")
+    .execute(&pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    let token = create_session(&pool, user_id).await.unwrap();
+    let motorcycle_id = sqlx::query(
+        "INSERT INTO motorcycles (make, model, userId, initialOdo) VALUES (?, ?, ?, ?)",
+    )
+    .bind("BMW")
+    .bind("R 80 G/S")
+    .bind(user_id)
+    .bind(1_000)
+    .execute(&pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+
+    (build_app(state), token, motorcycle_id, pool)
+}
+
+async fn json_request(
+    app: &axum::Router,
+    token: &str,
+    method: Method,
+    uri: String,
+    body: Value,
+) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                // The telemetry route is rate-limited per client address.
+                .header("x-forwarded-for", "203.0.113.7")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+const INGEST: &str = "/api/telemetry/battery";
+const MAC: &str = "FF:71:49:2F:A9:41";
+
+async fn telemetry_token(app: &axum::Router, session: &str) -> (String, i64) {
+    let (status, body) = json_request(
+        app,
+        session,
+        Method::POST,
+        "/api/settings/telemetry-tokens".to_string(),
+        json!({ "name": "Home Assistant" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body["telemetryToken"].get("tokenHash").is_none());
+    (
+        body["token"].as_str().unwrap().to_string(),
+        body["telemetryToken"]["id"].as_i64().unwrap(),
+    )
+}
+
+async fn ingest(app: &axum::Router, token: &str, readings: Value) -> (StatusCode, Value) {
+    json_request(
+        app,
+        token,
+        Method::POST,
+        INGEST.to_string(),
+        json!({ "readings": readings }),
+    )
+    .await
+}
+
+fn reading(at: &str, voltage: f64, running: bool, charging: bool, crank: f64) -> Value {
+    json!({
+        "monitor": MAC, "recordedAt": at, "voltage": voltage, "stateOfCharge": 85.0,
+        "temperature": 8.8, "crankMinimum": crank, "isRunning": running,
+        "isCharging": charging, "isLow": false, "isCold": false, "isOvervoltage": false,
+        "rssi": -71.0, "source": "homeAssistant",
+    })
+}
+
+async fn monitors(app: &axum::Router, session: &str) -> Vec<Value> {
+    let (status, body) = json_request(
+        app,
+        session,
+        Method::GET,
+        "/api/battery-monitors".to_string(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["batteryMonitors"].as_array().unwrap().clone()
+}
+
+/// A relay's first post creates the monitor without a bike; the user then
+/// assigns it and reads the history through the motorcycle.
+#[tokio::test]
+async fn relay_reports_a_monitor_and_the_user_assigns_it() {
+    let (app, session, motorcycle_id, _pool) = setup_test_app().await;
+    let (token, _) = telemetry_token(&app, &session).await;
+
+    let (status, body) = ingest(
+        &app,
+        &token,
+        json!([{
+            "monitor": "ff:71:49:2f:a9:41", "name": "moto-monitor A941",
+            "recordedAt": "2026-12-20T10:00:00+01:00", "voltage": 12.72,
+            "stateOfCharge": 91.0, "crankMinimum": 0, "isRunning": false, "isCharging": false,
+            "source": "homeAssistant",
+        }]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({ "accepted": 1, "duplicates": 0, "skipped": 0 })
+    );
+
+    let list = monitors(&app, &session).await;
+    assert_eq!(list.len(), 1);
+    let monitor = &list[0];
+    assert_eq!(monitor["identifier"], MAC);
+    assert_eq!(monitor["name"], "moto-monitor A941");
+    assert_eq!(monitor["motorcycleId"], Value::Null);
+    assert_eq!(monitor["lastSeenAt"], "2026-12-20T09:00:00Z");
+    assert_eq!(monitor["latest"]["voltage"], 12.72);
+    assert_eq!(monitor["latest"]["stateOfCharge"], 91);
+    // 0 V is the board's "no crank yet".
+    assert_eq!(monitor["latest"]["crankMinimum"], Value::Null);
+    assert!(monitor.get("userId").is_none());
+
+    let battery_uri = format!("/api/motorcycles/{motorcycle_id}/battery?days=730");
+    let (status, body) = json_request(
+        &app,
+        &session,
+        Method::GET,
+        battery_uri.clone(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["monitor"], Value::Null);
+    assert_eq!(body["readings"], json!([]));
+
+    let id = monitor["id"].as_i64().unwrap();
+    let (status, body) = json_request(
+        &app,
+        &session,
+        Method::PUT,
+        format!("/api/battery-monitors/{id}"),
+        json!({ "motorcycleId": motorcycle_id, "batteryType": "agm" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["batteryMonitor"]["motorcycleId"], motorcycle_id);
+    assert_eq!(body["batteryMonitor"]["batteryType"], "agm");
+    // Keys that were not sent stay as they are.
+    assert_eq!(body["batteryMonitor"]["name"], "moto-monitor A941");
+
+    let (status, body) = json_request(&app, &session, Method::GET, battery_uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["monitor"]["id"], id);
+    assert_eq!(body["latest"]["voltage"], 12.72);
+    assert_eq!(body["readings"].as_array().unwrap().len(), 1);
+    assert_eq!(body["readings"][0]["recordedAt"], "2026-12-20T09:00:00Z");
+    assert_eq!(body["readings"][0]["isRunning"], false);
+}
+
+#[tokio::test]
+async fn a_ride_and_a_charge_become_events() {
+    let (app, session, motorcycle_id, _pool) = setup_test_app().await;
+    let (token, _) = telemetry_token(&app, &session).await;
+
+    let (status, body) = ingest(
+        &app,
+        &token,
+        json!([
+            // Sent out of order on purpose.
+            reading("2026-12-20T10:00:10Z", 13.9, true, true, 10.2),
+            reading("2026-12-20T09:00:00Z", 12.7, false, false, 0.0),
+            reading("2026-12-20T10:30:00Z", 12.9, false, false, 10.2),
+            reading("2026-12-20T12:00:00Z", 13.4, false, true, 10.2),
+            reading("2026-12-20T14:00:00Z", 13.0, false, false, 10.2),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accepted"], 5);
+
+    // The same batch again changes nothing.
+    let (_, body) = ingest(
+        &app,
+        &token,
+        json!([reading("2026-12-20T10:00:10Z", 13.9, true, true, 10.2)]),
+    )
+    .await;
+    assert_eq!(
+        body,
+        json!({ "accepted": 0, "duplicates": 1, "skipped": 0 })
+    );
+
+    // A late reading from another relay does not invent events.
+    let (_, body) = ingest(
+        &app,
+        &token,
+        json!([reading("2026-12-20T09:30:00Z", 14.0, true, true, 9.9)]),
+    )
+    .await;
+    assert_eq!(body["accepted"], 1);
+
+    let id = monitors(&app, &session).await[0]["id"].as_i64().unwrap();
+    json_request(
+        &app,
+        &session,
+        Method::PUT,
+        format!("/api/battery-monitors/{id}"),
+        json!({ "motorcycleId": motorcycle_id }),
+    )
+    .await;
+    let (_, body) = json_request(
+        &app,
+        &session,
+        Method::GET,
+        format!("/api/motorcycles/{motorcycle_id}/battery?days=730"),
+        Value::Null,
+    )
+    .await;
+    let events: Vec<(String, String)> = body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|e| {
+            (
+                e["occurredAt"].as_str().unwrap()[11..16].to_string(),
+                e["kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let expected = [
+        ("10:00", "crank"),
+        ("10:00", "rideStart"),
+        ("10:30", "rideEnd"),
+        ("12:00", "chargeStart"),
+        ("14:00", "chargeEnd"),
+    ]
+    .map(|(at, kind)| (at.to_string(), kind.to_string()));
+    assert_eq!(events, expected);
+    let crank = body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "crank")
+        .unwrap();
+    assert_eq!(crank["voltage"], 10.2);
+}
+
+#[tokio::test]
+async fn unavailable_readings_are_skipped_and_nonsense_is_rejected() {
+    let (app, session, _, _pool) = setup_test_app().await;
+    let (token, _) = telemetry_token(&app, &session).await;
+
+    // Home Assistant sends null for an unavailable sensor; a missing
+    // recordedAt means now.
+    let (status, body) = ingest(
+        &app,
+        &token,
+        json!([
+            { "monitor": MAC, "voltage": null, "stateOfCharge": null },
+            { "monitor": MAC, "voltage": 12.6 },
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({ "accepted": 1, "duplicates": 0, "skipped": 1 })
+    );
+    assert_eq!(
+        monitors(&app, &session).await[0]["latest"]["source"],
+        "other"
+    );
+
+    for bad in [
+        json!([{ "monitor": MAC, "voltage": 120.0 }]),
+        json!([{ "monitor": "", "voltage": 12.0 }]),
+        json!([{ "monitor": MAC, "voltage": 12.0, "stateOfCharge": 140 }]),
+        json!([{ "monitor": MAC, "voltage": 12.0, "recordedAt": "yesterday" }]),
+        json!([{ "monitor": MAC, "voltage": 12.0, "source": "carrier pigeon" }]),
+    ] {
+        let (status, body) = ingest(&app, &token, bad.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} -> {body}");
+    }
+}
+
+/// A telemetry token posts readings and does nothing else; the iOS app
+/// relays with its session.
+#[tokio::test]
+async fn telemetry_tokens_only_post_readings() {
+    let (app, session, motorcycle_id, _pool) = setup_test_app().await;
+    let (token, token_id) = telemetry_token(&app, &session).await;
+
+    for uri in [
+        "/api/battery-monitors".to_string(),
+        "/api/motorcycles".to_string(),
+        format!("/api/motorcycles/{motorcycle_id}/battery"),
+        "/api/settings/telemetry-tokens".to_string(),
+    ] {
+        let (status, _) = json_request(&app, &token, Method::GET, uri.clone(), Value::Null).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+    }
+
+    let (status, _) = ingest(&app, &session, json!([{ "monitor": MAC, "voltage": 12.5 }])).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = ingest(&app, "nonsense", json!([])).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = json_request(
+        &app,
+        &session,
+        Method::GET,
+        "/api/settings/telemetry-tokens".to_string(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["telemetryTokens"].as_array().unwrap().len(), 1);
+    assert!(body["telemetryTokens"][0]["tokenPrefix"]
+        .as_str()
+        .unwrap()
+        .starts_with("mmt_"));
+
+    let (status, _) = json_request(
+        &app,
+        &session,
+        Method::DELETE,
+        format!("/api/settings/telemetry-tokens/{token_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = ingest(&app, &token, json!([{ "monitor": MAC, "voltage": 12.5 }])).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn monitors_belong_to_one_user() {
+    let (app, session, motorcycle_id, pool) = setup_test_app().await;
+    ingest(&app, &session, json!([{ "monitor": MAC, "voltage": 12.5 }])).await;
+    let id = monitors(&app, &session).await[0]["id"].as_i64().unwrap();
+
+    let other_id = sqlx::query(
+        "INSERT INTO users (email, username, name, passwordHash, role) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind("other@example.com")
+    .bind("other")
+    .bind("Other")
+    .bind(hash_password("password123").unwrap())
+    .bind("user")
+    .execute(&pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    let other = create_session(&pool, other_id).await.unwrap();
+
+    assert!(monitors(&app, &other).await.is_empty());
+    let monitor_uri = format!("/api/battery-monitors/{id}");
+    let (status, _) = json_request(
+        &app,
+        &other,
+        Method::PUT,
+        monitor_uri.clone(),
+        json!({ "name": "mine now" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = json_request(
+        &app,
+        &other,
+        Method::DELETE,
+        monitor_uri.clone(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = json_request(
+        &app,
+        &other,
+        Method::GET,
+        format!("/api/motorcycles/{motorcycle_id}/battery"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The same board reported by the other user is their own monitor.
+    ingest(&app, &other, json!([{ "monitor": MAC, "voltage": 11.9 }])).await;
+    assert_eq!(monitors(&app, &other).await.len(), 1);
+    assert_eq!(monitors(&app, &session).await[0]["latest"]["voltage"], 12.5);
+
+    // Someone else's bike cannot be assigned.
+    let other_monitor = monitors(&app, &other).await[0]["id"].as_i64().unwrap();
+    let (status, _) = json_request(
+        &app,
+        &other,
+        Method::PUT,
+        format!("/api/battery-monitors/{other_monitor}"),
+        json!({ "motorcycleId": motorcycle_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Taking it off the bike and deleting it.
+    let (status, body) = json_request(
+        &app,
+        &session,
+        Method::PUT,
+        monitor_uri.clone(),
+        json!({ "motorcycleId": motorcycle_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = json_request(
+        &app,
+        &session,
+        Method::PUT,
+        monitor_uri.clone(),
+        json!({ "motorcycleId": null }),
+    )
+    .await;
+    assert_eq!(body["batteryMonitor"]["motorcycleId"], Value::Null);
+    let (status, _) = json_request(&app, &session, Method::DELETE, monitor_uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(monitors(&app, &session).await.is_empty());
+    let readings: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM batteryReadings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(readings, 1, "only the other user's reading is left");
+}

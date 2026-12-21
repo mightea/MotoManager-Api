@@ -779,3 +779,73 @@ pub struct McpAuditEntry {
     pub detail: Option<String>,
     pub created_at: String,
 }
+
+/// A moto-monitor board (migration 066). `motorcycle_id` is `None` until the
+/// user assigns the board a relay reported to one of their bikes.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+#[sqlx(rename_all = "camelCase")]
+pub struct BatteryMonitor {
+    pub id: i64,
+    #[serde(skip_serializing)]
+    pub user_id: i64,
+    pub motorcycle_id: Option<i64>,
+    pub identifier: String,
+    pub name: Option<String>,
+    /// "leadAcid" | "agm" | "lifepo4".
+    pub battery_type: Option<String>,
+    pub firmware_version: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+#[sqlx(rename_all = "camelCase")]
+pub struct BatteryReading {
+    pub id: i64,
+    pub monitor_id: i64,
+    /// UTC, "YYYY-MM-DDTHH:MM:SSZ".
+    pub recorded_at: String,
+    pub voltage: f64,
+    pub state_of_charge: Option<i64>,
+    pub temperature: Option<f64>,
+    pub crank_minimum: Option<f64>,
+    pub is_running: Option<bool>,
+    pub is_charging: Option<bool>,
+    pub is_low: Option<bool>,
+    pub is_cold: Option<bool>,
+    pub is_overvoltage: Option<bool>,
+    pub rssi: Option<i64>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+#[sqlx(rename_all = "camelCase")]
+pub struct BatteryEvent {
+    pub id: i64,
+    pub monitor_id: i64,
+    /// "crank" | "rideStart" | "rideEnd" | "chargeStart" | "chargeEnd".
+    pub kind: String,
+    pub occurred_at: String,
+    pub voltage: Option<f64>,
+}
+
+/// Credential of a battery-monitor relay. The secret is returned once at
+/// creation; only its hash is stored.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+#[sqlx(rename_all = "camelCase")]
+pub struct TelemetryToken {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    #[serde(skip_serializing)]
+    pub token_hash: String,
+    pub token_prefix: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+}

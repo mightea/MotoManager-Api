@@ -1,6 +1,7 @@
 pub mod api_token;
 pub mod password;
 pub mod session;
+pub mod telemetry_token;
 
 use axum::{
     extract::{FromRef, FromRequestParts},

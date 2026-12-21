@@ -164,6 +164,28 @@ pub fn build_app(state: AppState) -> Router {
                 .delete(handlers::odometer_changes::delete_odometer_change),
         )
         .route(
+            "/api/motorcycles/{id}/battery",
+            get(handlers::battery::get_motorcycle_battery),
+        )
+        .route(
+            "/api/battery-monitors",
+            get(handlers::battery::list_battery_monitors),
+        )
+        .route(
+            "/api/battery-monitors/{id}",
+            put(handlers::battery::update_battery_monitor)
+                .delete(handlers::battery::delete_battery_monitor),
+        )
+        .route(
+            "/api/settings/telemetry-tokens",
+            get(handlers::battery::list_telemetry_tokens)
+                .post(handlers::battery::create_telemetry_token),
+        )
+        .route(
+            "/api/settings/telemetry-tokens/{id}",
+            delete(handlers::battery::revoke_telemetry_token),
+        )
+        .route(
             "/api/motorcycles/{id}/torque-specs",
             get(handlers::torque_specs::list_torque_specs)
                 .post(handlers::torque_specs::create_torque_spec),
@@ -454,6 +476,23 @@ pub fn build_app(state: AppState) -> Router {
         .merge(oauth::public_routes())
         .layer(GovernorLayer::new(governor_conf));
 
+    // Battery telemetry from relays. A relay posts every few minutes and in
+    // short bursts while the engine runs; the limit only stops a runaway one.
+    let telemetry_governor = Arc::new(
+        GovernorConfigBuilder::default()
+            .per_second(1)
+            .burst_size(120)
+            .key_extractor(rate_limit::ProxyAwareIpKeyExtractor)
+            .finish()
+            .expect("valid governor config"),
+    );
+    let telemetry_routes = Router::new()
+        .route(
+            "/api/telemetry/battery",
+            post(handlers::battery::ingest_battery_readings),
+        )
+        .layer(GovernorLayer::new(telemetry_governor));
+
     // MCP endpoint: the token middleware runs before the protocol handler, so
     // an unauthenticated request never reaches the MCP layer (see `mcp`).
     let mcp_routes = Router::new()
@@ -465,6 +504,7 @@ pub fn build_app(state: AppState) -> Router {
 
     router
         .merge(auth_routes)
+        .merge(telemetry_routes)
         .merge(mcp_routes)
         .merge(oauth::metadata_routes())
         .with_state(state)

@@ -201,6 +201,19 @@ All routes are prefixed with `/api`. Routes marked **auth** require a valid bear
 | GET | `/api/home` | auth | Home dashboard data |
 | GET | `/api/health` | — | Health check |
 
+### Battery telemetry
+
+Readings from moto-monitor boards, posted by a relay (Home Assistant, later the iOS app or an ESP32 gateway) with a telemetry token. See [`docs/battery-telemetry.md`](docs/battery-telemetry.md).
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/telemetry/battery` | Store readings (telemetry token or session) |
+| GET | `/api/battery-monitors` | Monitors with their latest reading |
+| PUT / DELETE | `/api/battery-monitors/{id}` | Assign, rename or delete a monitor |
+| GET | `/api/motorcycles/{id}/battery` | Monitor, latest reading, history and events of a bike |
+| GET / POST | `/api/settings/telemetry-tokens` | List or create relay tokens |
+| DELETE | `/api/settings/telemetry-tokens/{id}` | Revoke a relay token |
+
 ### MCP server
 
 `POST /mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server
