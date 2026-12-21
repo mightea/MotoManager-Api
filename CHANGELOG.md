@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.0](https://github.com/mightea/MotoManager-Api/compare/v0.30.1...v0.31.0) (2026-12-21)
+
+
+### Features
+
+* store battery telemetry from moto-monitor relays ([e220886](https://github.com/mightea/MotoManager-Api/commit/e220886816f65144df7da3915d8994f9765f75b0))
+
 ## [0.30.1](https://github.com/mightea/MotoManager-Api/compare/v0.30.0...v0.30.1) (2026-12-20)
 
 
