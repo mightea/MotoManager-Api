@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.32.0](https://github.com/mightea/MotoManager-Api/compare/v0.31.0...v0.32.0) (2026-12-21)
+
+
+### Features
+
+* distribute battery monitor firmware ([42835b6](https://github.com/mightea/MotoManager-Api/commit/42835b682ef03a3af222512b681347a130cd32c4))
+* drop battery readings several relays report, accept them by motorcycle ([e40085a](https://github.com/mightea/MotoManager-Api/commit/e40085a81a2caca880ac2e886190cb823c40b032))
+
 ## [0.31.0](https://github.com/mightea/MotoManager-Api/compare/v0.30.1...v0.31.0) (2026-12-21)
 
 
