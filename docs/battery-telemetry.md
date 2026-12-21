@@ -97,3 +97,22 @@ compared with the previous one:
   about 600 buckets (`voltage`, `voltageMin`, `voltageMax`, `stateOfCharge`,
   `temperature`, `isRunning`, `isCharging`); `events` newest first, at most 200.
   `monitor` is null for a bike without one.
+
+## Firmware images
+
+Boards with MCUboot take a new firmware over Bluetooth; the server hands the images to the app.
+
+| | |
+|---|---|
+| `GET /api/battery-firmware?hardware=0` | The images, newest version first (any signed-in user). `hardware` is the board variant from the monitor's device info. |
+| `POST /api/battery-firmware?hardware=0&fileName=…&notes=…` | Admin only. The body is the signed MCUboot image (`zephyr.signed.bin`); the version comes from its header. A version exists once per board variant (409 otherwise). |
+| `GET /api/battery-firmware/{id}/download` | The image as uploaded (any signed-in user). |
+| `DELETE /api/battery-firmware/{id}` | Admin only. |
+
+```bash
+curl -X POST "https://moto-api.example.com/api/battery-firmware?hardware=0&notes=Fix" \
+  -H "Authorization: Bearer $ADMIN_SESSION" -H "Content-Type: application/octet-stream" \
+  --data-binary @build/firmware/zephyr/zephyr.signed.bin
+```
+
+The server does not check the signature; the board does. The entry carries the file's SHA-256 so a client can check its download.

@@ -800,6 +800,22 @@ pub struct BatteryMonitor {
     pub updated_at: String,
 }
 
+/// A firmware image for moto-monitor boards, without the image itself.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+#[sqlx(rename_all = "camelCase")]
+pub struct BatteryFirmware {
+    pub id: i64,
+    /// The board variant from the monitor's device info.
+    pub hardware: i64,
+    pub version: String,
+    pub file_name: Option<String>,
+    pub size: i64,
+    pub sha256: String,
+    pub notes: Option<String>,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
 #[sqlx(rename_all = "camelCase")]

@@ -177,6 +177,22 @@ pub fn build_app(state: AppState) -> Router {
                 .delete(handlers::battery::delete_battery_monitor),
         )
         .route(
+            "/api/battery-firmware",
+            get(handlers::battery_firmware::list_battery_firmware)
+                .post(handlers::battery_firmware::upload_battery_firmware)
+                .layer(DefaultBodyLimit::max(
+                    handlers::battery_firmware::MAX_FIRMWARE_BYTES,
+                )),
+        )
+        .route(
+            "/api/battery-firmware/{id}",
+            delete(handlers::battery_firmware::delete_battery_firmware),
+        )
+        .route(
+            "/api/battery-firmware/{id}/download",
+            get(handlers::battery_firmware::download_battery_firmware),
+        )
+        .route(
             "/api/settings/telemetry-tokens",
             get(handlers::battery::list_telemetry_tokens)
                 .post(handlers::battery::create_telemetry_token),

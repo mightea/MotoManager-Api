@@ -3,6 +3,7 @@ pub mod api_tokens;
 pub mod auth;
 pub mod backups;
 pub mod battery;
+pub mod battery_firmware;
 pub mod bmwbike;
 pub mod boxxerparts;
 pub mod catalog_torque_specs;

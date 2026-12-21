@@ -697,3 +697,155 @@ async fn a_relay_that_only_knows_the_bike_reports_by_motorcycle() {
     );
     assert_eq!(monitors(&app, &session).await.len(), 1);
 }
+
+// ---- Firmware distribution -------------------------------------------------
+
+/// An MCUboot image: 32-byte header with the version, then a body.
+fn firmware_image(major: u8, minor: u8, revision: u16) -> Vec<u8> {
+    let body = vec![0xA5u8; 600];
+    let mut image = vec![0x3D, 0xB8, 0xF3, 0x96, 0, 0, 0, 0];
+    image.extend_from_slice(&32u16.to_le_bytes());
+    image.extend_from_slice(&0u16.to_le_bytes());
+    image.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    image.extend_from_slice(&0u32.to_le_bytes());
+    image.extend_from_slice(&[major, minor]);
+    image.extend_from_slice(&revision.to_le_bytes());
+    image.extend_from_slice(&[0; 8]);
+    image.extend_from_slice(&body);
+    image
+}
+
+async fn raw_request(
+    app: &axum::Router,
+    token: &str,
+    method: Method,
+    uri: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Vec<u8>) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, bytes.to_vec())
+}
+
+async fn admin_session(pool: &sqlx::SqlitePool) -> String {
+    let admin_id = sqlx::query(
+        "INSERT INTO users (email, username, name, passwordHash, role) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind("admin@example.com")
+    .bind("admin")
+    .bind("Admin")
+    .bind("x")
+    .bind("admin")
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    create_session(pool, admin_id).await.unwrap()
+}
+
+#[tokio::test]
+async fn admins_upload_firmware_and_every_user_can_load_it() {
+    let (app, user, _, pool) = setup_test_app().await;
+    let admin = admin_session(&pool).await;
+    let upload =
+        "/api/battery-firmware?hardware=0&fileName=zephyr.signed.bin&notes=Erste%20Version";
+
+    // Only admins upload.
+    let (status, _) = raw_request(&app, &user, Method::POST, upload, firmware_image(0, 2, 8)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let old = firmware_image(0, 2, 8);
+    let (status, body) = raw_request(&app, &admin, Method::POST, upload, old.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(created["version"], "0.2.8");
+    assert_eq!(created["hardware"], 0);
+    assert_eq!(created["size"], old.len() as i64);
+    assert_eq!(created["fileName"], "zephyr.signed.bin");
+    assert_eq!(created["notes"], "Erste Version");
+    assert_eq!(created["sha256"].as_str().unwrap().len(), 64);
+    assert!(created.get("image").is_none());
+
+    // The same version again is refused; a file that is no image too.
+    let (status, _) = raw_request(&app, &admin, Method::POST, upload, old.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = raw_request(
+        &app,
+        &admin,
+        Method::POST,
+        "/api/battery-firmware",
+        b":10000000".repeat(20),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut cut = firmware_image(0, 4, 0);
+    cut.truncate(100);
+    let (status, _) = raw_request(&app, &admin, Method::POST, "/api/battery-firmware", cut).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 0.10.0 is newer than 0.9.3, and another board variant is kept apart.
+    for (uri, image) in [
+        ("/api/battery-firmware", firmware_image(0, 9, 3)),
+        ("/api/battery-firmware", firmware_image(0, 10, 0)),
+        ("/api/battery-firmware?hardware=1", firmware_image(1, 0, 0)),
+    ] {
+        let (status, _) = raw_request(&app, &admin, Method::POST, uri, image).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (status, list) = json_request(
+        &app,
+        &user,
+        Method::GET,
+        "/api/battery-firmware?hardware=0".to_string(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let versions: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(versions, ["0.10.0", "0.9.3", "0.2.8"]);
+    let (_, all) = json_request(
+        &app,
+        &user,
+        Method::GET,
+        "/api/battery-firmware".to_string(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(all.as_array().unwrap().len(), 4);
+
+    // A user downloads exactly what was uploaded.
+    let id = created["id"].as_i64().unwrap();
+    let download = format!("/api/battery-firmware/{id}/download");
+    let (status, bytes) = raw_request(&app, &user, Method::GET, &download, Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, old);
+
+    // Only admins delete.
+    let item = format!("/api/battery-firmware/{id}");
+    let (status, _) = raw_request(&app, &user, Method::DELETE, &item, Vec::new()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = raw_request(&app, &admin, Method::DELETE, &item, Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = raw_request(&app, &user, Method::GET, &download, Vec::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
