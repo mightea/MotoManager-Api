@@ -50,13 +50,23 @@ readings per request; rate-limited per client address (burst 120, then 1/s).
 }
 ```
 
-- Only `monitor` is required. It is the id the relay knows the board by: its
+- Only `monitor` (or `motorcycleId`, see below) is required. It is the id the relay knows the board by: its
   Bluetooth address (compared upper-case), or any name up to 64 characters.
 - A reading with `voltage: null` (board unavailable) is skipped, not an error.
 - `recordedAt` defaults to now; a time more than 10 minutes ahead is set to now.
 - `crankMinimum` 0 means "no crank yet" and is stored as null.
 - `source`: `homeAssistant`, `ios`, `gateway` or `other` (default).
 - The same `monitor` + `recordedAt` again is ignored, so retries are safe.
+- Several relays may report the same board. A reading within 30 seconds of a
+  stored one that shows the same state (flags and crank minimum) counts as
+  the same measurement and is dropped (`duplicates` in the answer); a change
+  of state is always kept. So no relay needs to post more often than every
+  30 seconds while nothing changes.
+- A relay that cannot name the board sends `motorcycleId` instead of
+  `monitor` (the iOS app: iOS hides Bluetooth addresses). The reading goes to
+  the monitor assigned to that bike. If the bike has none, one is created
+  with the identifier `bike:<id>`; when a board is assigned to the bike
+  later, that stand-in's history moves to the board and it is removed.
 - A monitor that is not known yet is created without a motorcycle.
 
 Response: `{ "accepted": 1, "duplicates": 0, "skipped": 0 }`. Values out of

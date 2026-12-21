@@ -511,3 +511,189 @@ async fn monitors_belong_to_one_user() {
         .unwrap();
     assert_eq!(readings, 1, "only the other user's reading is left");
 }
+
+#[tokio::test]
+async fn the_same_measurement_from_several_relays_is_stored_once() {
+    let (app, session, _motorcycle_id, _pool) = setup_test_app().await;
+    let (token, _) = telemetry_token(&app, &session).await;
+
+    let from = |source: &str, at: &str, voltage: f64, running: bool, crank: f64| {
+        let mut value = reading(at, voltage, running, running, crank);
+        value["source"] = json!(source);
+        value
+    };
+
+    // Home Assistant, the iOS app and a gateway hear the same broadcast and
+    // stamp it a few seconds apart.
+    let (_, body) = ingest(
+        &app,
+        &token,
+        json!([from(
+            "homeAssistant",
+            "2026-12-20T09:00:00Z",
+            12.70,
+            false,
+            0.0
+        )]),
+    )
+    .await;
+    assert_eq!(body["accepted"], 1);
+    let (_, body) = ingest(
+        &app,
+        &session,
+        json!([
+            from("ios", "2026-12-20T09:00:04Z", 12.70, false, 0.0),
+            from("ios", "2026-12-20T08:59:50Z", 12.71, false, 0.0),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        body,
+        json!({ "accepted": 0, "duplicates": 2, "skipped": 0 })
+    );
+    let (_, body) = ingest(
+        &app,
+        &token,
+        json!([from("gateway", "2026-12-20T09:00:29Z", 12.69, false, 0.0)]),
+    )
+    .await;
+    assert_eq!(body["duplicates"], 1);
+
+    // A relay that does not know a flag still matches.
+    let (_, body) = ingest(
+        &app,
+        &token,
+        json!([{ "monitor": MAC, "recordedAt": "2026-12-20T09:00:10Z", "voltage": 12.7 }]),
+    )
+    .await;
+    assert_eq!(body["duplicates"], 1);
+
+    // A change of state inside the window is news, once.
+    let (_, body) = ingest(
+        &app,
+        &session,
+        json!([from("ios", "2026-12-20T09:00:12Z", 13.9, true, 10.1)]),
+    )
+    .await;
+    assert_eq!(body["accepted"], 1);
+    let (_, body) = ingest(
+        &app,
+        &token,
+        json!([from(
+            "homeAssistant",
+            "2026-12-20T09:00:15Z",
+            13.9,
+            true,
+            10.1
+        )]),
+    )
+    .await;
+    assert_eq!(body["duplicates"], 1);
+
+    // Outside the window it is the next measurement.
+    let (_, body) = ingest(
+        &app,
+        &token,
+        json!([from(
+            "homeAssistant",
+            "2026-12-20T09:00:50Z",
+            13.9,
+            true,
+            10.1
+        )]),
+    )
+    .await;
+    assert_eq!(body["accepted"], 1);
+}
+
+#[tokio::test]
+async fn a_relay_that_only_knows_the_bike_reports_by_motorcycle() {
+    let (app, session, motorcycle_id, _pool) = setup_test_app().await;
+    let by_bike = |at: &str, voltage: f64| {
+        json!({
+            "motorcycleId": motorcycle_id, "recordedAt": at, "voltage": voltage,
+            "isRunning": false, "isCharging": false, "source": "ios",
+        })
+    };
+
+    let (status, body) = ingest(
+        &app,
+        &session,
+        json!([by_bike("2026-12-20T09:00:00Z", 12.6)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accepted"], 1);
+    let list = monitors(&app, &session).await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["motorcycleId"], motorcycle_id);
+    assert_eq!(list[0]["identifier"], format!("bike:{motorcycle_id}"));
+
+    // Neither a reading without a target nor one for a foreign bike.
+    let (status, _) = ingest(&app, &session, json!([{ "voltage": 12.6 }])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = ingest(
+        &app,
+        &session,
+        json!([{ "motorcycleId": motorcycle_id + 999, "voltage": 12.6 }]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Home Assistant reports the board by its address; the user assigns it.
+    ingest(
+        &app,
+        &session,
+        json!([
+            reading("2026-12-20T09:00:05Z", 12.6, false, false, 0.0),
+            reading("2026-12-20T11:00:00Z", 12.5, false, false, 0.0),
+        ]),
+    )
+    .await;
+    let list = monitors(&app, &session).await;
+    assert_eq!(list.len(), 2);
+    let board = list.iter().find(|m| m["identifier"] == MAC).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (status, _) = json_request(
+        &app,
+        &session,
+        Method::PUT,
+        format!("/api/battery-monitors/{board}"),
+        json!({ "motorcycleId": motorcycle_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The bike's stand-in monitor is gone and its history is on the board.
+    let list = monitors(&app, &session).await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], board);
+    let (_, body) = json_request(
+        &app,
+        &session,
+        Method::GET,
+        format!("/api/motorcycles/{motorcycle_id}/battery?days=730"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(body["monitor"]["id"], board);
+    assert_eq!(body["latest"]["recordedAt"], "2026-12-20T11:00:00Z");
+
+    // From now on the app's readings land on the board and are compared
+    // with what Home Assistant sent.
+    let (_, body) = ingest(
+        &app,
+        &session,
+        json!([
+            by_bike("2026-12-20T11:00:08Z", 12.5),
+            by_bike("2026-12-20T13:00:00Z", 12.4),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        body,
+        json!({ "accepted": 1, "duplicates": 1, "skipped": 0 })
+    );
+    assert_eq!(monitors(&app, &session).await.len(), 1);
+}

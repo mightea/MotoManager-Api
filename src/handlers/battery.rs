@@ -46,6 +46,13 @@ const MAX_HISTORY_DAYS: i64 = 730;
 /// The history is averaged into about this many points, whatever the range.
 const HISTORY_POINTS: i64 = 600;
 const MAX_EVENTS: i64 = 200;
+/// Several relays can hear the same broadcast and stamp it a few seconds
+/// apart. A reading this close to a stored one that shows the same state is
+/// the same measurement and is dropped; a change of state is always kept.
+const DUPLICATE_WINDOW_SECONDS: i64 = 30;
+/// Identifier of the monitor made for a bike whose relay cannot name the
+/// board (iOS hides Bluetooth addresses), followed by the motorcycle id.
+const BIKE_IDENTIFIER_PREFIX: &str = "bike:";
 
 fn timestamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -59,15 +66,18 @@ pub struct IngestRequest {
     pub readings: Vec<IngestReading>,
 }
 
-/// One reading as a relay sends it. Everything but `monitor` is optional so
-/// a relay can pass on "unavailable" as `null`; a reading without a voltage
-/// is skipped. Numbers are floats because Home Assistant templates give
-/// "85.0" for a percentage.
+/// One reading as a relay sends it. It names the board (`monitor`) or, if
+/// the relay cannot, the bike it sits on (`motorcycleId`); `monitor` wins if
+/// both are there. Everything else is optional so a relay can pass on
+/// "unavailable" as `null`; a reading without a voltage is skipped. Numbers
+/// are floats because Home Assistant templates give "85.0" for a percentage.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IngestReading {
     /// Stable id of the board: its Bluetooth address, or a name chosen in the relay.
-    pub monitor: String,
+    pub monitor: Option<String>,
+    /// The bike the board is on, for relays that only know that.
+    pub motorcycle_id: Option<i64>,
     pub name: Option<String>,
     pub firmware_version: Option<String>,
     /// RFC 3339; absent = now.
@@ -85,9 +95,16 @@ pub struct IngestReading {
     pub source: Option<String>,
 }
 
+/// Which monitor a reading belongs to.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Target {
+    Identifier(String),
+    Motorcycle(i64),
+}
+
 /// A reading after validation.
 struct Checked {
-    identifier: String,
+    target: Target,
     name: Option<String>,
     firmware_version: Option<String>,
     recorded_at: String,
@@ -131,13 +148,20 @@ fn normalize_identifier(raw: &str) -> String {
 
 /// `Ok(None)` for a reading without a voltage (the board was unavailable).
 fn check(index: usize, reading: IngestReading, now: DateTime<Utc>) -> AppResult<Option<Checked>> {
-    let identifier = normalize_identifier(&reading.monitor);
-    if identifier.is_empty() || identifier.chars().count() > MAX_IDENTIFIER_LEN {
-        return Err(bad(
-            index,
-            &format!("monitor must be 1 to {MAX_IDENTIFIER_LEN} characters"),
-        ));
-    }
+    let target = match (reading.monitor.as_deref(), reading.motorcycle_id) {
+        (Some(monitor), _) => {
+            let identifier = normalize_identifier(monitor);
+            if identifier.is_empty() || identifier.chars().count() > MAX_IDENTIFIER_LEN {
+                return Err(bad(
+                    index,
+                    &format!("monitor must be 1 to {MAX_IDENTIFIER_LEN} characters"),
+                ));
+            }
+            Target::Identifier(identifier)
+        }
+        (None, Some(motorcycle_id)) => Target::Motorcycle(motorcycle_id),
+        (None, None) => return Err(bad(index, "monitor or motorcycleId is required")),
+    };
     let Some(voltage) = reading.voltage else {
         return Ok(None);
     };
@@ -190,7 +214,7 @@ fn check(index: usize, reading: IngestReading, now: DateTime<Utc>) -> AppResult<
     };
 
     Ok(Some(Checked {
-        identifier,
+        target,
         name: short_text(reading.name, MAX_NAME_LEN),
         firmware_version: short_text(reading.firmware_version, 32),
         recorded_at: timestamp(recorded_at),
@@ -247,10 +271,41 @@ async fn find_or_create_monitor(
     reading: &Checked,
     now: &str,
 ) -> AppResult<i64> {
+    let (identifier, motorcycle_id) = match &reading.target {
+        Target::Identifier(identifier) => (identifier.clone(), None),
+        Target::Motorcycle(motorcycle_id) => {
+            let owned: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM motorcycles WHERE id = ? AND userId = ?")
+                    .bind(motorcycle_id)
+                    .bind(user_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            if owned == 0 {
+                return Err(AppError::NotFound("Motorcycle not found".to_string()));
+            }
+            // A board another relay reported by its address comes first.
+            let assigned: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM batteryMonitors WHERE userId = ? AND motorcycleId = ? \
+                 ORDER BY identifier LIKE 'bike:%' ASC, lastSeenAt DESC, id DESC LIMIT 1",
+            )
+            .bind(user_id)
+            .bind(motorcycle_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if let Some(id) = assigned {
+                return Ok(id);
+            }
+            (
+                format!("{BIKE_IDENTIFIER_PREFIX}{motorcycle_id}"),
+                Some(*motorcycle_id),
+            )
+        }
+    };
+
     let existing: Option<i64> =
         sqlx::query_scalar("SELECT id FROM batteryMonitors WHERE userId = ? AND identifier = ?")
             .bind(user_id)
-            .bind(&reading.identifier)
+            .bind(&identifier)
             .fetch_optional(&mut **tx)
             .await?;
     if let Some(id) = existing {
@@ -268,11 +323,12 @@ async fn find_or_create_monitor(
     }
 
     let id = sqlx::query(
-        "INSERT INTO batteryMonitors (userId, identifier, name, createdAt, updatedAt) \
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO batteryMonitors (userId, motorcycleId, identifier, name, createdAt, updatedAt) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(user_id)
-    .bind(&reading.identifier)
+    .bind(motorcycle_id)
+    .bind(&identifier)
     .bind(&reading.name)
     .bind(now)
     .bind(now)
@@ -283,9 +339,47 @@ async fn find_or_create_monitor(
     Ok(id)
 }
 
+/// Whether the monitor already has this measurement from another relay: a
+/// reading within the window that shows the same state.
+async fn is_duplicate(
+    tx: &mut Transaction<'_, Sqlite>,
+    monitor_id: i64,
+    reading: &Checked,
+) -> AppResult<bool> {
+    let Ok(time) = DateTime::parse_from_rfc3339(&reading.recorded_at) else {
+        return Ok(false);
+    };
+    let time = time.with_timezone(&Utc);
+    let window = Duration::seconds(DUPLICATE_WINDOW_SECONDS);
+    // A flag one relay does not know matches anything. The crank minimum
+    // must match, or the crank of a start would be lost.
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM batteryReadings WHERE monitorId = ?1 AND recordedAt BETWEEN ?2 AND ?3 \
+         AND (isRunning IS NULL OR ?4 IS NULL OR isRunning = ?4) \
+         AND (isCharging IS NULL OR ?5 IS NULL OR isCharging = ?5) \
+         AND (isLow IS NULL OR ?6 IS NULL OR isLow = ?6) \
+         AND (isCold IS NULL OR ?7 IS NULL OR isCold = ?7) \
+         AND (isOvervoltage IS NULL OR ?8 IS NULL OR isOvervoltage = ?8) \
+         AND ABS(COALESCE(crankMinimum, 0) - ?9) < 0.0005 LIMIT 1",
+    )
+    .bind(monitor_id)
+    .bind(timestamp(time - window))
+    .bind(timestamp(time + window))
+    .bind(reading.is_running)
+    .bind(reading.is_charging)
+    .bind(reading.is_low)
+    .bind(reading.is_cold)
+    .bind(reading.is_overvoltage)
+    .bind(reading.crank_minimum.unwrap_or(0.0))
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(found.is_some())
+}
+
 /// `POST /api/telemetry/battery`: stores a batch of readings. Accepts a
 /// telemetry token or a session. A monitor that is not known yet is created
-/// without a motorcycle. Sending a reading again is harmless.
+/// without a motorcycle. Sending a reading again is harmless, and so is a
+/// second relay that reports the same measurement.
 pub async fn ingest_battery_readings(
     State(pool): State<SqlitePool>,
     sender: TelemetrySender,
@@ -311,20 +405,25 @@ pub async fn ingest_battery_readings(
     readings.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
 
     let mut tx = pool.begin().await?;
-    let mut monitor_ids: HashMap<String, i64> = HashMap::new();
+    let mut monitor_ids: HashMap<Target, i64> = HashMap::new();
     let mut accepted = 0;
     let mut duplicates = 0;
 
     for reading in &readings {
-        let monitor_id = match monitor_ids.get(&reading.identifier) {
+        let monitor_id = match monitor_ids.get(&reading.target) {
             Some(id) => *id,
             None => {
                 let id =
                     find_or_create_monitor(&mut tx, sender.user_id, reading, &now_text).await?;
-                monitor_ids.insert(reading.identifier.clone(), id);
+                monitor_ids.insert(reading.target.clone(), id);
                 id
             }
         };
+
+        if is_duplicate(&mut tx, monitor_id, reading).await? {
+            duplicates += 1;
+            continue;
+        }
 
         let newest = sqlx::query_as::<_, BatteryReading>(
             "SELECT * FROM batteryReadings WHERE monitorId = ? ORDER BY recordedAt DESC LIMIT 1",
@@ -504,8 +603,70 @@ pub async fn update_battery_monitor(
     .execute(&pool)
     .await?;
 
+    if let Some(motorcycle_id) = monitor.motorcycle_id {
+        absorb_bike_monitor(&pool, &monitor, motorcycle_id).await?;
+    }
+
     let monitor = load_monitor(&pool, id, user.id).await?;
     Ok(Json(json!({ "batteryMonitor": monitor })))
+}
+
+/// A board was assigned to a bike that so far only had the monitor made for
+/// readings sent by motorcycle: its history moves to the board and it goes.
+async fn absorb_bike_monitor(
+    pool: &SqlitePool,
+    monitor: &BatteryMonitor,
+    motorcycle_id: i64,
+) -> AppResult<()> {
+    let identifier = format!("{BIKE_IDENTIFIER_PREFIX}{motorcycle_id}");
+    if monitor.identifier == identifier {
+        return Ok(());
+    }
+    let placeholder: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM batteryMonitors WHERE userId = ? AND identifier = ? AND id != ?",
+    )
+    .bind(monitor.user_id)
+    .bind(&identifier)
+    .bind(monitor.id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(placeholder) = placeholder else {
+        return Ok(());
+    };
+
+    let mut tx = pool.begin().await?;
+    // What the board already has for the same moment stays; the rest moves.
+    sqlx::query("UPDATE OR IGNORE batteryReadings SET monitorId = ? WHERE monitorId = ?")
+        .bind(monitor.id)
+        .bind(placeholder)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE OR IGNORE batteryEvents SET monitorId = ? WHERE monitorId = ?")
+        .bind(monitor.id)
+        .bind(placeholder)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM batteryEvents WHERE monitorId = ?")
+        .bind(placeholder)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM batteryReadings WHERE monitorId = ?")
+        .bind(placeholder)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM batteryMonitors WHERE id = ?")
+        .bind(placeholder)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE batteryMonitors SET lastSeenAt = \
+         (SELECT MAX(recordedAt) FROM batteryReadings WHERE monitorId = ?1) WHERE id = ?1",
+    )
+    .bind(monitor.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// `DELETE /api/battery-monitors/{id}`: removes the monitor with its history.
