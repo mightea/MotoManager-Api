@@ -3,7 +3,7 @@
 //! `currencies.conversionFactor` is **CHF per one unit of the currency**: every
 //! consumer multiplies a foreign amount by it to get CHF (`normalizedPrice`,
 //! `normalizedCost`, fleet stats, the MCP tools, the webapp). Frankfurter quotes
-//! `from=CHF` as units of the currency per CHF, so the stored factor is the
+//! `base=CHF` as units of the currency per CHF, so the stored factor is the
 //! reciprocal of the quoted rate.
 //!
 //! Rates are fetched when a currency is created, on demand from the admin page
@@ -23,7 +23,9 @@ use crate::error::AppResult;
 /// The currency every amount is normalised to; its factor is always 1.
 pub const BASE_CURRENCY: &str = "CHF";
 
-const RATE_API: &str = "https://api.frankfurter.dev/v1/latest";
+/// v2 blends many central banks; v1 is ECB-only and answers 404 for currencies
+/// the ECB doesn't quote (UGX, KES, ...).
+const RATE_API: &str = "https://api.frankfurter.dev/v2/rates";
 
 /// Rates older than this are refreshed by the background task.
 const MAX_RATE_AGE: Duration = Duration::from_secs(24 * 3600);
@@ -49,7 +51,7 @@ pub async fn fetch_rate(code: String) -> Result<f64, String> {
         .build()
         .map_err(|e| format!("HTTP client: {e}"))?;
 
-    let url = url::Url::parse_with_params(RATE_API, [("from", BASE_CURRENCY), ("to", &code)])
+    let url = url::Url::parse_with_params(RATE_API, [("base", BASE_CURRENCY), ("quotes", &code)])
         .map_err(|e| format!("invalid URL: {e}"))?;
     let response = client
         .get(url)
@@ -63,15 +65,21 @@ pub async fn fetch_rate(code: String) -> Result<f64, String> {
         .json()
         .await
         .map_err(|e| format!("invalid response: {e}"))?;
+    factor_from_response(&json, &code)
+}
+
+/// Pick `code` out of a `/v2/rates` answer
+/// (`[{"base":"CHF","quote":"UGX","rate":5012,...}]`) and turn it into a factor.
+pub fn factor_from_response(json: &serde_json::Value, code: &str) -> Result<f64, String> {
     let rate = json
-        .get("rates")
-        .and_then(|r| r.get(&code))
-        .and_then(|r| r.as_f64())
+        .as_array()
+        .and_then(|rates| rates.iter().find(|r| r["quote"] == code))
+        .and_then(|r| r["rate"].as_f64())
         .ok_or_else(|| format!("no rate for {code}"))?;
     factor_from_quote(rate).ok_or_else(|| format!("invalid rate {rate} for {code}"))
 }
 
-/// Turn a `from=CHF` quote (units of the currency per CHF) into the stored
+/// Turn a `base=CHF` quote (units of the currency per CHF) into the stored
 /// factor (CHF per unit of the currency).
 pub fn factor_from_quote(units_per_chf: f64) -> Option<f64> {
     (units_per_chf.is_finite() && units_per_chf > 0.0).then(|| 1.0 / units_per_chf)

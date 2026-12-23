@@ -234,7 +234,7 @@ async fn refresh_updates_fetched_rates_and_leaves_failures_untouched() {
 
     let report = currency_rates::refresh_all(&pool, |code: String| async move {
         match code.as_str() {
-            // Frankfurter quotes from=CHF: 1.0937 EUR per CHF.
+            // Frankfurter quotes base=CHF: 1.0937 EUR per CHF.
             "EUR" => Ok(currency_rates::factor_from_quote(1.0937).unwrap()),
             "CHF" => panic!("the base currency is never fetched"),
             _ => Err("rate source unreachable".to_string()),
@@ -301,6 +301,52 @@ fn factor_is_the_reciprocal_of_the_chf_quote() {
     assert_eq!(currency_rates::factor_from_quote(2.0), Some(0.5));
     assert_eq!(currency_rates::factor_from_quote(0.0), None);
     assert_eq!(currency_rates::factor_from_quote(f64::NAN), None);
+}
+
+#[test]
+fn reads_the_factor_from_a_rates_response() {
+    let body = json!([
+        { "date": "2026-12-23", "base": "CHF", "quote": "EUR", "rate": 1.0805 },
+        { "date": "2026-12-23", "base": "CHF", "quote": "UGX", "rate": 5012 },
+    ]);
+    assert_eq!(
+        currency_rates::factor_from_response(&body, "UGX"),
+        Ok(1.0 / 5012.0)
+    );
+    assert!(currency_rates::factor_from_response(&body, "AUD").is_err());
+    assert!(currency_rates::factor_from_response(&json!({ "message": "x" }), "UGX").is_err());
+}
+
+#[tokio::test]
+async fn very_small_factors_survive_refresh_and_manual_edit() {
+    let (app, pool, admin, _user) = setup_test_app().await;
+    let id = insert_currency(&pool, "UGX", 0.0002, Some(OLD)).await;
+
+    let report = currency_rates::refresh_all(&pool, |_| async { Ok(1.0 / 5012.0) })
+        .await
+        .unwrap();
+    assert_eq!(report.updated, vec!["UGX".to_string()]);
+    assert_eq!(rate_row(&pool, "UGX").await.0, 1.0 / 5012.0);
+
+    let r = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/admin/currencies/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "conversionFactor": 0.00019951 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(r).await["currency"]["conversionFactor"],
+        0.00019951
+    );
 }
 
 #[tokio::test]
