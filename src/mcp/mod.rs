@@ -14,6 +14,8 @@
 //!   gave `firmwareAccess`, and only while that user is an admin. For every
 //!   other token they are neither listed nor callable. Uploads arrive as
 //!   drafts; reaching the users takes a separate publish call.
+//!   `list_firmware_installations` is the only tool that shows data of other
+//!   users: their name, motorcycle and firmware version, never measurements.
 //! - **Scope**: read tokens may only call tools annotated `read_only_hint`;
 //!   the check is central (`call_tool`) and defaults to "write" for any tool
 //!   without an explicit read-only annotation.

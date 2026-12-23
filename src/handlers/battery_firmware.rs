@@ -17,8 +17,10 @@ use axum::{
 use chrono::{Duration, SecondsFormat, Utc};
 use rand::Rng;
 use serde::Deserialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool};
+use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool};
+use std::collections::HashMap;
 
 use crate::{
     auth::{api_token::hash_token, extract_bearer_token, AdminUser, AuthUser},
@@ -30,7 +32,8 @@ use crate::{
 
 /// The application slot of the boards is well below this.
 pub const MAX_FIRMWARE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_NOTES_LEN: usize = 1000;
+/// Longer notes are cut here; the MCP tools refuse them instead.
+pub const MAX_NOTES_LEN: usize = 4000;
 const MAX_FILE_NAME_LEN: usize = 120;
 const MCUBOOT_MAGIC: [u8; 4] = [0x3D, 0xB8, 0xF3, 0x96];
 const MCUBOOT_HEADER_LEN: usize = 32;
@@ -300,6 +303,77 @@ pub async fn update_battery_firmware(
         );
     }
     Ok(Json(updated))
+}
+
+/// The numbers of a version ("0.2.8", also with a build number behind) as the
+/// one `image_version` stores; `None` if it does not start with three.
+fn version_code(version: &str) -> Option<i64> {
+    let mut parts = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<i64>().ok());
+    let (major, minor, revision) = (parts.next()??, parts.next()??, parts.next()??);
+    (major <= 255 && minor <= 255 && revision <= 65535)
+        .then_some(major << 24 | minor << 16 | revision)
+}
+
+/// `GET /api/battery-firmware/installations`: which firmware the boards of
+/// all users run, for admins. Boards that never reported a version are listed
+/// too, so the total is honest. No measurements and no Bluetooth address.
+pub async fn list_firmware_installations(
+    State(pool): State<SqlitePool>,
+    AdminUser(_admin): AdminUser,
+) -> AppResult<Json<Value>> {
+    let newest: HashMap<i64, (String, i64)> = sqlx::query_as::<_, (i64, String, i64)>(
+        "SELECT hardware, version, versionCode FROM batteryFirmware \
+             WHERE publishedAt IS NOT NULL ORDER BY versionCode ASC, id ASC",
+    )
+    .fetch_all(&pool)
+    .await?
+    .into_iter()
+    .map(|(hardware, version, code)| (hardware, (version, code)))
+    .collect();
+    let rows = sqlx::query(
+        "SELECT m.id, m.userId, u.username, u.name AS userName, m.name AS monitorName, \
+                b.make, b.model, m.firmwareVersion, m.hardware, m.firmwareReportedAt, m.lastSeenAt \
+         FROM batteryMonitors m JOIN users u ON u.id = m.userId \
+         LEFT JOIN motorcycles b ON b.id = m.motorcycleId \
+         ORDER BY u.username COLLATE NOCASE, m.id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let installations: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let version: Option<String> = row.get("firmwareVersion");
+            let hardware: Option<i64> = row.get("hardware");
+            let latest = hardware.and_then(|h| newest.get(&h));
+            // Unknown unless the version, the variant and a release are known.
+            let update_available = version
+                .as_deref()
+                .and_then(version_code)
+                .zip(latest)
+                .map(|(running, (_, code))| running < *code);
+            let bike = row
+                .get::<Option<String>, _>("make")
+                .zip(row.get::<Option<String>, _>("model"))
+                .map(|(make, model)| format!("{make} {model}"));
+            json!({
+                "monitorId": row.get::<i64, _>("id"),
+                "monitorName": row.get::<Option<String>, _>("monitorName"),
+                "userId": row.get::<i64, _>("userId"),
+                "username": row.get::<String, _>("username"),
+                "userName": row.get::<Option<String>, _>("userName"),
+                "motorcycle": bike,
+                "firmwareVersion": version,
+                "hardware": hardware,
+                "firmwareReportedAt": row.get::<Option<String>, _>("firmwareReportedAt"),
+                "lastSeenAt": row.get::<Option<String>, _>("lastSeenAt"),
+                "latestVersion": latest.map(|(version, _)| version),
+                "updateAvailable": update_available,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "installations": installations })))
 }
 
 // ---- Upload permits (MCP) ---------------------------------------------------

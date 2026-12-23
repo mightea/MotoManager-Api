@@ -217,6 +217,8 @@ Readings from moto-monitor boards, posted by a relay (Home Assistant with a tele
 | GET / POST | `/api/battery-firmware` | List or (admin) upload moto-monitor firmware |
 | PUT / DELETE | `/api/battery-firmware/{id}` | Publish, withdraw, describe or delete firmware (admin) |
 | GET | `/api/battery-firmware/{id}/download` | Download a firmware image |
+| GET | `/api/battery-firmware/installations` | Which firmware the boards of all users run (admin) |
+| PUT | `/api/motorcycles/{id}/battery/firmware` | Report the firmware of a bike's board |
 
 ### MCP server
 
@@ -233,7 +235,7 @@ data. It is implemented in `src/mcp/` on top of the same handlers the apps use.
   Impersonation sessions cannot create or revoke tokens.
 - **Firmware access** (the only admin function): an admin can tick "Monitor-Firmware
   verwalten" when creating a write token or on the OAuth consent page. Such a
-  token also gets `list_firmware`, `start_firmware_upload`,
+  token also gets `list_firmware`, `list_firmware_installations`, `start_firmware_upload`,
   `update_firmware_notes`, `publish_firmware`, `withdraw_firmware` and
   `delete_firmware_draft`, for as long as its user is an admin. Other tokens
   neither see nor can call them. Uploads are drafts until published.

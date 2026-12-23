@@ -169,6 +169,10 @@ pub fn build_app(state: AppState) -> Router {
             get(handlers::battery::get_motorcycle_battery),
         )
         .route(
+            "/api/motorcycles/{id}/battery/firmware",
+            put(handlers::battery::report_monitor_firmware),
+        )
+        .route(
             "/api/battery-monitors",
             get(handlers::battery::list_battery_monitors),
         )
@@ -189,6 +193,10 @@ pub fn build_app(state: AppState) -> Router {
             "/api/battery-firmware/{id}",
             put(handlers::battery_firmware::update_battery_firmware)
                 .delete(handlers::battery_firmware::delete_battery_firmware),
+        )
+        .route(
+            "/api/battery-firmware/installations",
+            get(handlers::battery_firmware::list_firmware_installations),
         )
         .route(
             "/api/battery-firmware/uploads",

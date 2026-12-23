@@ -798,6 +798,9 @@ pub struct BatteryMonitor {
     /// "leadAcid" | "agm" | "lifepo4".
     pub battery_type: Option<String>,
     pub firmware_version: Option<String>,
+    /// The board variant, once a relay that can read it reported it.
+    pub hardware: Option<i64>,
+    pub firmware_reported_at: Option<String>,
     pub last_seen_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,

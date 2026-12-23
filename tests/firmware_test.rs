@@ -136,6 +136,7 @@ async fn send(
                 .method(method)
                 .uri(uri)
                 .header(header::HOST, "localhost")
+                .header("x-forwarded-for", "127.0.0.1")
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .header(header::ACCEPT, "application/json, text/event-stream")
                 .header(header::CONTENT_TYPE, content_type)
@@ -325,10 +326,11 @@ async fn firmware_tools_need_a_token_an_admin_gave_that_access() {
     let firmware_tools =
         |names: Vec<String>| names.iter().filter(|n| n.contains("firmware")).count();
     assert_eq!(firmware_tools(tool_names(&env, &plain).await), 0);
-    assert_eq!(firmware_tools(tool_names(&env, &token).await), 6);
+    assert_eq!(firmware_tools(tool_names(&env, &token).await), 7);
 
     let calls = [
         ("list_firmware", json!({})),
+        ("list_firmware_installations", json!({})),
         ("start_firmware_upload", json!({ "hardware": 0 })),
         (
             "update_firmware_notes",
@@ -406,4 +408,108 @@ async fn an_mcp_client_uploads_a_draft_and_publishes_it() {
         let (status, _) = upload(&env, permit, "/uploads", again.clone()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+}
+
+#[tokio::test]
+async fn admins_see_which_firmware_the_boards_run() {
+    let env = setup(true).await;
+    let mut bikes = Vec::new();
+    for owner in ["alice", "root"] {
+        let id = sqlx::query(
+            "INSERT INTO motorcycles (make, model, userId) \
+             SELECT 'BMW', 'R 100', id FROM users WHERE username = ?",
+        )
+        .bind(owner)
+        .execute(&env.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        bikes.push(id);
+    }
+    let report = |bike: i64| format!("/api/motorcycles/{bike}/battery/firmware");
+    let list = "/api/battery-firmware/installations";
+
+    // Every user reports their own bikes only; reading the list is for admins.
+    let body = json!({ "firmwareVersion": "0.2.10", "hardware": 0, "name": "moto-monitor A941" });
+    let (status, answer) = send_json(
+        &env,
+        &env.user,
+        Method::PUT,
+        &report(bikes[0]),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["batteryMonitor"]["firmwareVersion"], "0.2.10");
+    assert_eq!(answer["batteryMonitor"]["hardware"], 0);
+    let (status, _) = send_json(&env, &env.user, Method::PUT, &report(bikes[1]), body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for bad in [
+        json!({ "firmwareVersion": " " }),
+        json!({ "firmwareVersion": "0.2.10", "hardware": 300 }),
+    ] {
+        let (status, _) = send_json(&env, &env.user, Method::PUT, &report(bikes[0]), bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, _) = send_json(&env, &env.user, Method::GET, list, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Without a release for the hardware nobody can tell; a draft is none.
+    let installed = || async {
+        let (status, body) = send_json(&env, &env.admin, Method::GET, list, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        body["installations"].clone()
+    };
+    let image = signed_image((0, 3, 0), &SERVER_KEY);
+    let (_, draft) = upload(&env, &env.admin, "?hardware=0&draft=true", image).await;
+    let boards = installed().await;
+    assert_eq!(boards.as_array().unwrap().len(), 1);
+    assert_eq!(boards[0]["username"], "alice");
+    assert_eq!(boards[0]["motorcycle"], "BMW R 100");
+    assert_eq!(boards[0]["updateAvailable"], Value::Null);
+    let item = format!("/api/battery-firmware/{}", draft["id"]);
+    let publish = json!({ "isPublished": true });
+    send_json(&env, &env.admin, Method::PUT, &item, publish).await;
+    assert_eq!(installed().await[0]["updateAvailable"], true);
+    assert_eq!(installed().await[0]["latestVersion"], "0.3.0");
+
+    // After the update. A late reading with the old version changes nothing.
+    let body = json!({ "firmwareVersion": "0.3.0" });
+    send_json(&env, &env.user, Method::PUT, &report(bikes[0]), body).await;
+    let late = json!({ "readings": [{
+        "motorcycleId": bikes[0], "voltage": 12.6, "firmwareVersion": "0.2.10",
+        "recordedAt": "2026-12-01T10:00:00Z",
+    }] });
+    let (status, _) = send_json(
+        &env,
+        &env.user,
+        Method::POST,
+        "/api/telemetry/battery",
+        late,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let board = &installed().await[0];
+    assert_eq!(board["firmwareVersion"], "0.3.0");
+    assert_eq!(board["hardware"], 0);
+    assert_eq!(board["updateAvailable"], false);
+
+    let body = json!({ "name": "fw", "scope": "write", "firmwareAccess": true });
+    let (_, token) = mint(&env, &env.admin, body).await;
+    let (failed, text) = call(&env, &token, "list_firmware_installations", json!({})).await;
+    assert!(!failed && text.contains("0.3.0"), "{text}");
+}
+
+#[tokio::test]
+async fn a_changelog_may_be_long() {
+    let env = setup(true).await;
+    let image = signed_image((0, 3, 0), &SERVER_KEY);
+    let (_, draft) = upload(&env, &env.admin, "?hardware=0&draft=true", image).await;
+    let item = format!("/api/battery-firmware/{}", draft["id"]);
+    let line = "- Erkennt den Motorstart zuverlässiger\n";
+    let notes = line.repeat(80);
+    let change = json!({ "notes": notes });
+    let (status, updated) = send_json(&env, &env.admin, Method::PUT, &item, change).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["notes"], notes.trim());
 }

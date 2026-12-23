@@ -50,6 +50,7 @@ const MAX_EVENTS: i64 = 200;
 /// apart. A reading this close to a stored one that shows the same state is
 /// the same measurement and is dropped; a change of state is always kept.
 const DUPLICATE_WINDOW_SECONDS: i64 = 30;
+const MAX_FIRMWARE_VERSION_LEN: usize = 32;
 /// Identifier of the monitor made for a bike whose relay cannot name the
 /// board (iOS hides Bluetooth addresses), followed by the motorcycle id.
 const BIKE_IDENTIFIER_PREFIX: &str = "bike:";
@@ -216,7 +217,7 @@ fn check(index: usize, reading: IngestReading, now: DateTime<Utc>) -> AppResult<
     Ok(Some(Checked {
         target,
         name: short_text(reading.name, MAX_NAME_LEN),
-        firmware_version: short_text(reading.firmware_version, 32),
+        firmware_version: short_text(reading.firmware_version, MAX_FIRMWARE_VERSION_LEN),
         recorded_at: timestamp(recorded_at),
         voltage,
         state_of_charge,
@@ -268,10 +269,11 @@ fn derive_events(previous: &BatteryReading, reading: &Checked) -> Vec<(&'static 
 async fn find_or_create_monitor(
     tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
-    reading: &Checked,
+    target: &Target,
+    name: Option<&str>,
     now: &str,
 ) -> AppResult<i64> {
-    let (identifier, motorcycle_id) = match &reading.target {
+    let (identifier, motorcycle_id) = match target {
         Target::Identifier(identifier) => (identifier.clone(), None),
         Target::Motorcycle(motorcycle_id) => {
             let owned: i64 =
@@ -329,7 +331,7 @@ async fn find_or_create_monitor(
     .bind(user_id)
     .bind(motorcycle_id)
     .bind(&identifier)
-    .bind(&reading.name)
+    .bind(name)
     .bind(now)
     .bind(now)
     .execute(&mut **tx)
@@ -413,8 +415,14 @@ pub async fn ingest_battery_readings(
         let monitor_id = match monitor_ids.get(&reading.target) {
             Some(id) => *id,
             None => {
-                let id =
-                    find_or_create_monitor(&mut tx, sender.user_id, reading, &now_text).await?;
+                let id = find_or_create_monitor(
+                    &mut tx,
+                    sender.user_id,
+                    &reading.target,
+                    reading.name.as_deref(),
+                    &now_text,
+                )
+                .await?;
                 monitor_ids.insert(reading.target.clone(), id);
                 id
             }
@@ -479,16 +487,18 @@ pub async fn ingest_battery_readings(
         sqlx::query(
             "UPDATE batteryMonitors SET \
                 lastSeenAt = MAX(COALESCE(lastSeenAt, ''), ?), \
-                name = COALESCE(name, ?), \
-                firmwareVersion = COALESCE(?, firmwareVersion) \
+                name = COALESCE(name, ?) \
              WHERE id = ?",
         )
         .bind(&reading.recorded_at)
         .bind(&reading.name)
-        .bind(&reading.firmware_version)
         .bind(monitor_id)
         .execute(&mut *tx)
         .await?;
+        if let Some(version) = &reading.firmware_version {
+            store_firmware_version(&mut tx, monitor_id, version, None, &reading.recorded_at)
+                .await?;
+        }
     }
     tx.commit().await?;
 
@@ -497,6 +507,68 @@ pub async fn ingest_battery_readings(
         "duplicates": duplicates,
         "skipped": skipped,
     })))
+}
+
+/// Keeps the version a board reported, unless a newer report is stored: a
+/// relay may deliver old readings late.
+async fn store_firmware_version(
+    tx: &mut Transaction<'_, Sqlite>,
+    monitor_id: i64,
+    version: &str,
+    hardware: Option<i64>,
+    reported_at: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE batteryMonitors SET firmwareVersion = ?1, hardware = COALESCE(?2, hardware), \
+         firmwareReportedAt = ?3 \
+         WHERE id = ?4 AND (firmwareReportedAt IS NULL OR firmwareReportedAt <= ?3)",
+    )
+    .bind(version)
+    .bind(hardware)
+    .bind(reported_at)
+    .bind(monitor_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirmwareReport {
+    pub firmware_version: String,
+    /// The board variant from the device info.
+    pub hardware: Option<i64>,
+    /// The board's Bluetooth name, for a monitor that has none yet.
+    pub name: Option<String>,
+}
+
+/// `PUT /api/motorcycles/{id}/battery/firmware`: what the board on this bike
+/// is running, from an app that read it over Bluetooth. Creates the bike's
+/// monitor if there is none, as a reading would.
+pub async fn report_monitor_firmware(
+    State(pool): State<SqlitePool>,
+    AuthUser(user): AuthUser,
+    Path(motorcycle_id): Path<i64>,
+    Json(body): Json<FirmwareReport>,
+) -> AppResult<Json<Value>> {
+    let version = short_text(Some(body.firmware_version), MAX_FIRMWARE_VERSION_LEN)
+        .ok_or_else(|| AppError::BadRequest("firmwareVersion is required".to_string()))?;
+    if body.hardware.is_some_and(|h| !(0..=255).contains(&h)) {
+        return Err(AppError::BadRequest(
+            "hardware must be between 0 and 255".to_string(),
+        ));
+    }
+    let name = short_text(body.name, MAX_NAME_LEN);
+    let now = timestamp(Utc::now());
+
+    let mut tx = pool.begin().await?;
+    let target = Target::Motorcycle(motorcycle_id);
+    let id = find_or_create_monitor(&mut tx, user.id, &target, name.as_deref(), &now).await?;
+    store_firmware_version(&mut tx, id, &version, body.hardware, &now).await?;
+    tx.commit().await?;
+
+    let monitor = load_monitor(&pool, id, user.id).await?;
+    Ok(Json(json!({ "batteryMonitor": monitor })))
 }
 
 // MARK: Monitors
@@ -635,6 +707,20 @@ async fn absorb_bike_monitor(
     };
 
     let mut tx = pool.begin().await?;
+    // The app reports a bike's firmware to its stand-in: keep the newer report.
+    sqlx::query(
+        "UPDATE batteryMonitors SET firmwareVersion = p.firmwareVersion, \
+         hardware = COALESCE(p.hardware, batteryMonitors.hardware), \
+         firmwareReportedAt = p.firmwareReportedAt \
+         FROM (SELECT firmwareVersion, hardware, firmwareReportedAt FROM batteryMonitors \
+               WHERE id = ?2) AS p \
+         WHERE batteryMonitors.id = ?1 \
+           AND p.firmwareReportedAt > COALESCE(batteryMonitors.firmwareReportedAt, '')",
+    )
+    .bind(monitor.id)
+    .bind(placeholder)
+    .execute(&mut *tx)
+    .await?;
     // What the board already has for the same moment stays; the rest moves.
     sqlx::query("UPDATE OR IGNORE batteryReadings SET monitorId = ? WHERE monitorId = ?")
         .bind(monitor.id)

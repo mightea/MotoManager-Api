@@ -641,6 +641,17 @@ async fn a_relay_that_only_knows_the_bike_reports_by_motorcycle() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    // The app says what the board runs; that goes to the same monitor.
+    let (status, _) = json_request(
+        &app,
+        &session,
+        Method::PUT,
+        format!("/api/motorcycles/{motorcycle_id}/battery/firmware"),
+        json!({ "firmwareVersion": "0.2.10", "hardware": 1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
     // Home Assistant reports the board by its address; the user assigns it.
     ingest(
         &app,
@@ -670,6 +681,8 @@ async fn a_relay_that_only_knows_the_bike_reports_by_motorcycle() {
     let list = monitors(&app, &session).await;
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["id"], board);
+    assert_eq!(list[0]["firmwareVersion"], "0.2.10");
+    assert_eq!(list[0]["hardware"], 1);
     let (_, body) = json_request(
         &app,
         &session,

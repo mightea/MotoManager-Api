@@ -62,8 +62,9 @@ listed, the user is an administrator who can distribute moto-monitor firmware to
 publish only when they ask for it.";
 
 /// Admin tools, available only to a principal with `firmware_access`.
-const FIRMWARE_TOOLS: [&str; 6] = [
+const FIRMWARE_TOOLS: [&str; 7] = [
     "list_firmware",
+    "list_firmware_installations",
     "start_firmware_upload",
     "update_firmware_notes",
     "publish_firmware",
@@ -131,8 +132,10 @@ pub struct StartFirmwareUploadParams {
     /// Board variant the image was built for (0 = DK with test board,
     /// 1 = Rev A). Ask the user when it is not certain.
     pub hardware: i64,
-    /// What is new, shown to the users in the app, in German (up to 1000
-    /// characters).
+    /// What is new, shown to the users in the app, in German (up to 4000
+    /// characters). One change per line, each starting with "- "; a line
+    /// without the dash is shown as a paragraph. Describe what a rider
+    /// notices, not the code.
     pub notes: Option<String>,
 }
 
@@ -148,7 +151,8 @@ pub struct FirmwareIdParams {
 pub struct UpdateFirmwareNotesParams {
     /// ID of the firmware image (from list_firmware).
     pub firmware_id: i64,
-    /// The new text, in German (up to 1000 characters); empty removes it.
+    /// The new changelog, in German (up to 4000 characters), one change per
+    /// line, each starting with "- "; empty removes it.
     pub notes: String,
 }
 
@@ -1757,6 +1761,21 @@ impl McpServer {
     }
 
     #[tool(
+        name = "list_firmware_installations",
+        description = "Which firmware the moto-monitor boards of all users run: one entry per board with its user, motorcycle, `firmwareVersion`, `hardware`, when it was reported, and whether a newer published version exists. Null = not reported yet; `updateAvailable` null = cannot be told.",
+        annotations(title = "List firmware installations", read_only_hint = true)
+    )]
+    async fn list_firmware_installations(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+    ) -> ToolResult {
+        let admin = firmware_admin(p)?;
+        let Json(installations) =
+            handlers::battery_firmware::list_firmware_installations(self.state(), admin).await?;
+        json_result(installations)
+    }
+
+    #[tool(
         name = "start_firmware_upload",
         description = "Begin uploading a signed firmware image (zephyr.signed.bin). Returns a curl command with a single-use permit; run it where the file is. The image is stored as a draft and its version is read from the file. Users get it only after publish_firmware.",
         annotations(
@@ -1795,7 +1814,7 @@ impl McpServer {
 
     #[tool(
         name = "update_firmware_notes",
-        description = "Change the release notes of a firmware image. On a published image the users see the new text at once.",
+        description = "Change the changelog (what is new) of a firmware image. The app shows it before an update, together with those of the versions in between. On a published image the users see the new text at once.",
         annotations(
             title = "Update firmware notes",
             read_only_hint = false,
@@ -1822,7 +1841,7 @@ impl McpServer {
 
     #[tool(
         name = "publish_firmware",
-        description = "Release a firmware image to ALL users: the app offers it to every board of that hardware running an older version. Boards that install it cannot be rolled back from here. Only call this when the user asked to publish this version.",
+        description = "Release a firmware image to ALL users with its changelog (`notes`; write one first with update_firmware_notes if it is null): the app offers it to every board of that hardware running an older version. Boards that install it cannot be rolled back from here. Only call this when the user asked to publish this version.",
         annotations(
             title = "Publish firmware",
             read_only_hint = false,
@@ -1906,9 +1925,7 @@ impl McpServer {
     }
 }
 
-/// Release notes are cut at this length by the handler; the tools refuse a
-/// longer text instead.
-const FIRMWARE_NOTES: usize = 1000;
+const FIRMWARE_NOTES: usize = handlers::battery_firmware::MAX_NOTES_LEN;
 
 /// `call_tool` already refuses the firmware tools without this right; the
 /// tools ask again so none of them depends on its entry in `FIRMWARE_TOOLS`.

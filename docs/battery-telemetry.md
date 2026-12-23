@@ -106,6 +106,7 @@ Boards with MCUboot take a new firmware over Bluetooth; the server hands the ima
 |---|---|
 | `GET /api/battery-firmware?hardware=0` | The published images, newest version first (any signed-in user). Admins add `includeDrafts=true` to see drafts. `hardware` is the board variant from the monitor's device info. |
 | `POST /api/battery-firmware?hardware=0&fileName=…&notes=…&draft=true` | Admin only. Without `draft=true` the image is published at once. The body is the signed MCUboot image (`zephyr.signed.bin`); the version comes from its header. A version exists once per board variant (409 otherwise). |
+| `GET /api/battery-firmware/installations` | Admin only. Which firmware the boards of all users run (see below). |
 | `GET /api/battery-firmware/{id}/download` | The image as uploaded (any signed-in user; drafts for admins only). |
 | `PUT /api/battery-firmware/{id}` | Admin only. `isPublished` publishes or withdraws, `notes` changes the text; only the keys sent change. |
 | `POST /api/battery-firmware/uploads` | The image from an MCP client, with the single-use permit (`mmu_…`, 15 minutes) from `start_firmware_upload`. Stored as a draft. |
@@ -118,6 +119,27 @@ curl -X POST "https://moto-api.example.com/api/battery-firmware?hardware=0&notes
 ```
 
 The entry carries the file's SHA-256 so a client can check its download.
+
+### Changelog
+
+`notes` says what is new in a version: up to 4000 characters of plain text, one
+change per line starting with `- `. A line without the dash is a paragraph. The
+app shows the notes of every version between the installed one and the newest.
+
+### Installed versions
+
+`PUT /api/motorcycles/{id}/battery/firmware` with
+`{ "firmwareVersion": "0.2.10", "hardware": 0, "name": "moto-monitor A941" }`
+(`hardware` and `name` optional) stores what the board on a bike runs. The iOS
+app sends it after connecting and after an update, unless the user has
+turned off passing values on. `firmwareVersion` in a reading does the same,
+without the hardware. A report older than the stored one is ignored.
+
+`GET /api/battery-firmware/installations` lists the boards of all users for
+admins: `{ "installations": [{ monitorId, monitorName, userId, username,
+userName, motorcycle, firmwareVersion, hardware, firmwareReportedAt, lastSeenAt,
+latestVersion, updateAvailable }] }`. `latestVersion` is the newest published
+image for that hardware; `updateAvailable` is null when it cannot be told.
 
 ### Signature
 
@@ -139,6 +161,6 @@ the server from starting.
 In the webapp: Admin › Monitor-Firmware. Over MCP: with a token that has
 firmware access (see "MCP server" in the README).
 
-1. Upload the image as a draft for its board variant.
+1. Upload the image as a draft for its board variant, with its changelog.
 2. Publish it. The app offers it to every board of that variant running an older version.
 3. Withdraw it if something is wrong. Boards that have it keep it, so a fix needs a higher version.
