@@ -204,7 +204,7 @@ All routes are prefixed with `/api`. Routes marked **auth** require a valid bear
 
 ### Battery telemetry
 
-Readings from moto-monitor boards, posted by a relay (Home Assistant, later the iOS app or an ESP32 gateway) with a telemetry token. See [`docs/battery-telemetry.md`](docs/battery-telemetry.md).
+Readings from moto-monitor boards, posted by a relay (Home Assistant with a telemetry token, the iOS app with its session, later an ESP32 gateway). See [`docs/battery-telemetry.md`](docs/battery-telemetry.md).
 
 | Method | Path | Description |
 |--------|------|-------------|

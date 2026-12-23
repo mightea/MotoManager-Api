@@ -9,7 +9,7 @@ Relays:
 | Relay | Credential | Status |
 |---|---|---|
 | Home Assistant (`docs/home-assistant/motomanager_battery.yaml`) | telemetry token | available |
-| iOS app | session | planned |
+| iOS app (once the battery monitor is turned on in its settings) | session | available |
 | ESP32 gateway | telemetry token | planned |
 
 ## Telemetry tokens
