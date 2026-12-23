@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.33.0](https://github.com/mightea/MotoManager-Api/compare/v0.32.0...v0.33.0) (2026-12-23)
+
+
+### Features
+
+* release firmware through drafts, a signature check and MCP tools ([bbf04b8](https://github.com/mightea/MotoManager-Api/commit/bbf04b8a14fc68e05eaf5a3493561ed9e79cba53))
+
+
+### Bug Fixes
+
+* fetch exchange rates for currencies the ECB does not quote ([e29e60d](https://github.com/mightea/MotoManager-Api/commit/e29e60d7b053ec922714c101d9b6444b22ca7c14))
+
 ## [0.32.0](https://github.com/mightea/MotoManager-Api/compare/v0.31.0...v0.32.0) (2026-12-21)
 
 
