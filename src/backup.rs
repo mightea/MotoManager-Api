@@ -337,7 +337,12 @@ fn collect_file_stats(dir: &Path, prefix: &str, out: &mut Vec<String>) -> std::i
 /// integrity_check`. A corrupt snapshot is deleted and reported as an error.
 /// Tables holding short-lived login material. Their rows are useless after a
 /// restore (users simply log in again) but dangerous in a leaked archive.
-const CREDENTIAL_TABLES: [&str; 3] = ["sessions", "challenges", "oauthAuthorizationCodes"];
+const CREDENTIAL_TABLES: [&str; 4] = [
+    "sessions",
+    "challenges",
+    "oauthAuthorizationCodes",
+    "batteryFirmwareUploads",
+];
 
 /// Empty [`CREDENTIAL_TABLES`] in the snapshot copy, then VACUUM so the deleted
 /// rows don't linger in free pages of the archived file.

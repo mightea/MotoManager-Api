@@ -15,8 +15,8 @@ use sqlx::SqlitePool;
 use crate::{
     auth::{
         api_token::{
-            display_prefix, generate_token, hash_token, TokenScope, MAX_ACTIVE_TOKENS_PER_USER,
-            MAX_TOKEN_LIFETIME_DAYS, MAX_TOKEN_NAME_LEN,
+            check_firmware_access, display_prefix, generate_token, hash_token, TokenScope,
+            MAX_ACTIVE_TOKENS_PER_USER, MAX_TOKEN_LIFETIME_DAYS, MAX_TOKEN_NAME_LEN,
         },
         AuthUser, NotImpersonated,
     },
@@ -47,6 +47,9 @@ pub struct CreateApiTokenRequest {
     pub scope: Option<String>,
     /// Optional lifetime; absent = does not expire until revoked.
     pub expires_in_days: Option<i64>,
+    /// Admins only: lets the token manage moto-monitor firmware.
+    #[serde(default)]
+    pub firmware_access: bool,
 }
 
 /// Mints a token. The secret is part of this response only — it is not
@@ -73,6 +76,7 @@ pub async fn create_api_token(
         Some(s) => TokenScope::parse(s)
             .ok_or_else(|| AppError::BadRequest("scope must be 'read' or 'write'".to_string()))?,
     };
+    check_firmware_access(&user, scope.as_str(), body.firmware_access)?;
     let now = Utc::now();
     let expires_at = match body.expires_in_days {
         None => None,
@@ -103,8 +107,8 @@ pub async fn create_api_token(
     let created_at = now.to_rfc3339();
 
     let id = sqlx::query(
-        "INSERT INTO apiTokens (userId, name, tokenHash, tokenPrefix, scope, createdAt, expiresAt) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO apiTokens (userId, name, tokenHash, tokenPrefix, scope, createdAt, expiresAt, \
+         firmwareAccess) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(user.id)
     .bind(&name)
@@ -113,6 +117,7 @@ pub async fn create_api_token(
     .bind(scope.as_str())
     .bind(&created_at)
     .bind(&expires_at)
+    .bind(body.firmware_access)
     .execute(&pool)
     .await?
     .last_insert_rowid();

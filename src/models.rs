@@ -728,6 +728,8 @@ pub struct ApiToken {
     pub refresh_expires_at: Option<String>,
     #[serde(skip_serializing)]
     pub previous_refresh_token_hash: Option<String>,
+    /// May manage moto-monitor firmware while its user is an admin.
+    pub firmware_access: bool,
 }
 
 /// A dynamically registered OAuth client (migration 052).
@@ -762,6 +764,7 @@ pub struct OauthAuthorizationCode {
     pub expires_at: String,
     pub used_at: Option<String>,
     pub issued_token_id: Option<i64>,
+    pub firmware_access: bool,
 }
 
 /// One MCP tool invocation, as shown in the user's audit view.
@@ -814,6 +817,10 @@ pub struct BatteryFirmware {
     pub sha256: String,
     pub notes: Option<String>,
     pub created_at: String,
+    /// `None` for a draft, which only admins see.
+    pub published_at: Option<String>,
+    /// Whether the server checked the signature against its configured key.
+    pub signature_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

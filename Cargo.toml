@@ -58,5 +58,7 @@ flate2 = "1"
 # Content fingerprint (pure-Rust) so a scheduled backup can skip when nothing
 # changed since the last one.
 sha2 = "0.11"
+# Ed25519 check of moto-monitor firmware images. Already in the tree through rustls.
+ring = "0.17"
 # MCP server (Streamable HTTP transport, mounted at /mcp). Pure-Rust.
 rmcp = { version = "3.6", features = ["transport-streamable-http-server"] }

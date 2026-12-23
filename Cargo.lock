@@ -1529,6 +1529,7 @@ dependencies = [
  "rand 0.10.3",
  "regex",
  "reqwest",
+ "ring",
  "rmcp",
  "rustls",
  "serde",

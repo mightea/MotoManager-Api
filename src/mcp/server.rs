@@ -30,11 +30,12 @@ use sqlx::SqlitePool;
 
 use super::validate::{self as v, ToolFailure};
 use crate::{
-    auth::{api_token::McpPrincipal, AuthUser},
+    auth::{api_token::McpPrincipal, AdminUser, AuthUser},
     config::Config,
     error::AppError,
     handlers::{
         self,
+        battery_firmware::{ListQuery, UpdateFirmwareRequest, PERMIT_TTL_MINUTES},
         expenses::ExpenseRequest,
         issues::{CreateIssueRequest, UpdateIssueRequest},
         maintenance::{MaintenanceFilter, MaintenanceRequest},
@@ -56,7 +57,19 @@ token and only ever see that user's own data. Dates are YYYY-MM-DD, distances ar
 fuel is litres. Call list_motorcycles first to learn the motorcycle IDs, and pass an \
 idempotency_key when you might retry a write. Motorcycles and their previous owners can be \
 created and edited (update_motorcycle, update_previous_owner change only the fields you pass); \
-nothing can be deleted. Read-only tokens cannot call the write tools.";
+nothing can be deleted. Read-only tokens cannot call the write tools. If firmware tools are \
+listed, the user is an administrator who can distribute moto-monitor firmware to all users: \
+publish only when they ask for it.";
+
+/// Admin tools, available only to a principal with `firmware_access`.
+const FIRMWARE_TOOLS: [&str; 6] = [
+    "list_firmware",
+    "start_firmware_upload",
+    "update_firmware_notes",
+    "publish_firmware",
+    "withdraw_firmware",
+    "delete_firmware_draft",
+];
 
 const AUDIT_RETENTION_DAYS: i64 = 90;
 const AUDIT_ARGS_MAX_CHARS: usize = 4000;
@@ -103,6 +116,40 @@ fn truncate_list(mut value: Value, key: &str, limit: usize) -> Value {
 pub struct MotorcycleIdParams {
     /// ID of the motorcycle (from list_motorcycles).
     pub motorcycle_id: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListFirmwareParams {
+    /// Only images for this board variant (0 = DK with test board, 1 = Rev A).
+    pub hardware: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StartFirmwareUploadParams {
+    /// Board variant the image was built for (0 = DK with test board,
+    /// 1 = Rev A). Ask the user when it is not certain.
+    pub hardware: i64,
+    /// What is new, shown to the users in the app, in German (up to 1000
+    /// characters).
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FirmwareIdParams {
+    /// ID of the firmware image (from list_firmware).
+    pub firmware_id: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateFirmwareNotesParams {
+    /// ID of the firmware image (from list_firmware).
+    pub firmware_id: i64,
+    /// The new text, in German (up to 1000 characters); empty removes it.
+    pub notes: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1683,9 +1730,214 @@ impl McpServer {
         .await?;
         json_result(value)
     }
+
+    // ---- firmware tools (admins, see FIRMWARE_TOOLS) ------------------------
+
+    #[tool(
+        name = "list_firmware",
+        description = "Firmware images for moto-monitor boards, newest version first, drafts included. `publishedAt` null = draft, which no user sees. The app offers each board the newest published version for its hardware. `signatureVerified` false = the server had no key to check the signature against.",
+        annotations(title = "List firmware", read_only_hint = true)
+    )]
+    async fn list_firmware(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<ListFirmwareParams>,
+    ) -> ToolResult {
+        let AdminUser(admin) = firmware_admin(p)?;
+        let Json(firmware) = handlers::battery_firmware::list_battery_firmware(
+            self.state(),
+            AuthUser(admin),
+            Query(ListQuery {
+                hardware: args.hardware,
+                include_drafts: true,
+            }),
+        )
+        .await?;
+        json_result(json!({ "firmware": firmware }))
+    }
+
+    #[tool(
+        name = "start_firmware_upload",
+        description = "Begin uploading a signed firmware image (zephyr.signed.bin). Returns a curl command with a single-use permit; run it where the file is. The image is stored as a draft and its version is read from the file. Users get it only after publish_firmware.",
+        annotations(
+            title = "Start firmware upload",
+            read_only_hint = false,
+            destructive_hint = false
+        )
+    )]
+    async fn start_firmware_upload(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<StartFirmwareUploadParams>,
+    ) -> ToolResult {
+        let token_id = p.token_id;
+        let AdminUser(admin) = firmware_admin(p)?;
+        let notes = v::text("notes", args.notes.as_deref(), FIRMWARE_NOTES)?;
+        let permit = handlers::battery_firmware::create_upload_permit(
+            &self.pool,
+            admin.id,
+            token_id,
+            args.hardware,
+            notes,
+        )
+        .await?;
+        let url = format!("{}/api/battery-firmware/uploads", self.config.public_url);
+        json_result(json!({
+            "command": format!(
+                "curl -sS -X POST '{url}' -H 'Authorization: Bearer {permit}' \
+                 -H 'Content-Type: application/octet-stream' --data-binary @zephyr.signed.bin"
+            ),
+            "expiresInMinutes": PERMIT_TTL_MINUTES,
+            "next": "Replace zephyr.signed.bin with the path of the file and run the command. \
+                     It answers with the stored draft, including its id and version.",
+        }))
+    }
+
+    #[tool(
+        name = "update_firmware_notes",
+        description = "Change the release notes of a firmware image. On a published image the users see the new text at once.",
+        annotations(
+            title = "Update firmware notes",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn update_firmware_notes(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<UpdateFirmwareNotesParams>,
+    ) -> ToolResult {
+        let notes = v::text("notes", Some(&args.notes), FIRMWARE_NOTES)?.unwrap_or_default();
+        self.change_firmware(
+            p,
+            args.firmware_id,
+            UpdateFirmwareRequest {
+                notes: Some(notes),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        name = "publish_firmware",
+        description = "Release a firmware image to ALL users: the app offers it to every board of that hardware running an older version. Boards that install it cannot be rolled back from here. Only call this when the user asked to publish this version.",
+        annotations(
+            title = "Publish firmware",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn publish_firmware(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<FirmwareIdParams>,
+    ) -> ToolResult {
+        self.change_firmware(
+            p,
+            args.firmware_id,
+            UpdateFirmwareRequest {
+                is_published: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        name = "withdraw_firmware",
+        description = "Stop offering a published firmware image; it becomes a draft again. Boards that already installed it keep running it.",
+        annotations(
+            title = "Withdraw firmware",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn withdraw_firmware(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<FirmwareIdParams>,
+    ) -> ToolResult {
+        self.change_firmware(
+            p,
+            args.firmware_id,
+            UpdateFirmwareRequest {
+                is_published: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        name = "delete_firmware_draft",
+        description = "Permanently delete a firmware draft, e.g. to upload the same version again. A published image must be withdrawn first.",
+        annotations(
+            title = "Delete firmware draft",
+            read_only_hint = false,
+            destructive_hint = true
+        )
+    )]
+    async fn delete_firmware_draft(
+        &self,
+        Extension(p): Extension<McpPrincipal>,
+        Parameters(args): Parameters<FirmwareIdParams>,
+    ) -> ToolResult {
+        firmware_admin(p)?;
+        // One statement, so an image published a moment ago is not deleted.
+        let deleted =
+            sqlx::query("DELETE FROM batteryFirmware WHERE id = ? AND publishedAt IS NULL")
+                .bind(args.firmware_id)
+                .execute(&self.pool)
+                .await
+                .map_err(AppError::from)?
+                .rows_affected();
+        if deleted == 0 {
+            return Err(AppError::NotFound(
+                "no firmware draft with this ID; a published image must be withdrawn first"
+                    .to_string(),
+            )
+            .into());
+        }
+        json_result(json!({ "deleted": args.firmware_id }))
+    }
+}
+
+/// Release notes are cut at this length by the handler; the tools refuse a
+/// longer text instead.
+const FIRMWARE_NOTES: usize = 1000;
+
+/// `call_tool` already refuses the firmware tools without this right; the
+/// tools ask again so none of them depends on its entry in `FIRMWARE_TOOLS`.
+fn firmware_admin(p: McpPrincipal) -> Result<AdminUser, ToolFailure> {
+    if !p.firmware_access {
+        return Err(AppError::Forbidden.into());
+    }
+    Ok(AdminUser(p.user))
 }
 
 impl McpServer {
+    async fn change_firmware(
+        &self,
+        p: McpPrincipal,
+        id: i64,
+        change: UpdateFirmwareRequest,
+    ) -> ToolResult {
+        let admin = firmware_admin(p)?;
+        let Json(firmware) = handlers::battery_firmware::update_battery_firmware(
+            self.state(),
+            State(self.config.clone()),
+            admin,
+            Path(id),
+            Json(change),
+        )
+        .await?;
+        json_result(json!({ "firmware": firmware }))
+    }
+
     /// Fill the price / normalized price / currency form keys for a
     /// motorcycle. A new amount or currency falls back to the stored
     /// counterpart, so changing one re-derives the normalized (CHF) value;
@@ -1829,6 +2081,15 @@ impl rmcp::handler::server::tool::IntoCallToolResult for ToolFailure {
     }
 }
 
+/// Who is calling, as the token middleware established it.
+fn principal(context: &RequestContext<RoleServer>) -> Option<&McpPrincipal> {
+    context
+        .extensions
+        .get::<Parts>()?
+        .extensions
+        .get::<McpPrincipal>()
+}
+
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         let mut implementation = Implementation::from_build_env();
@@ -1844,16 +2105,19 @@ impl ServerHandler for McpServer {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         // MCP 2026-07-28 (SEP-2549) makes `ttlMs`/`cacheScope` mandatory on
         // list results; rmcp advertises that revision via `server/discover`
         // and Claude Code rejects a tools/list reply without them. Older
-        // peers ignore the extra fields. The tool set is fixed per build,
-        // so a private, short-lived cache entry is safe.
+        // peers ignore the extra fields. The tool set is fixed per build
+        // and token, so a private, short-lived cache entry is safe.
+        let firmware_access = principal(&context).is_some_and(|p| p.firmware_access);
+        let mut tools = self.tool_router.list_all();
+        tools.retain(|t| firmware_access || !FIRMWARE_TOOLS.contains(&t.name.as_ref()));
         Ok(ListToolsResult {
             result_type: Some(ResultType::COMPLETE),
-            tools: self.tool_router.list_all(),
+            tools,
             ttl_ms: Some(TOOL_LIST_TTL_MS),
             cache_scope: Some(CacheScope::Private),
             ..Default::default()
@@ -1871,10 +2135,7 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let principal = context
-            .extensions
-            .get::<Parts>()
-            .and_then(|parts| parts.extensions.get::<McpPrincipal>())
+        let principal = principal(&context)
             .cloned()
             .ok_or_else(|| ErrorData::invalid_request("missing API token principal", None))?;
 
@@ -1885,6 +2146,15 @@ impl ServerHandler for McpServer {
             self.audit(&principal, &name, &arguments, "error", Some("unknown tool"))
                 .await;
             return Err(ErrorData::invalid_params("tool not found", None));
+        }
+        if FIRMWARE_TOOLS.contains(&name.as_str()) && !principal.firmware_access {
+            let detail = "token has no firmware access";
+            self.audit(&principal, &name, &arguments, "denied", Some(detail))
+                .await;
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "Forbidden: this API token cannot call {name}. An administrator can create a token with firmware access in MotoManager settings."
+            ))])
+            .into());
         }
         if !self.is_read_only(&name) && !principal.scope.allows_write() {
             let detail = "token scope is read-only";

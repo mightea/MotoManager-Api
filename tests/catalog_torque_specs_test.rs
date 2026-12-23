@@ -48,6 +48,7 @@ async fn setup() -> Ctx {
         backup_keep: 14,
         frontend_version: None,
         mcp_allowed_hosts: Vec::new(),
+        firmware_public_keys: Vec::new(),
         public_url: "http://localhost:3001".to_string(),
     };
     let rp_origin = url::Url::parse("http://localhost:5173").unwrap();

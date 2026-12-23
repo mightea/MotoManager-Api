@@ -37,6 +37,7 @@ async fn setup_test_app() -> (axum::Router, String, i64, sqlx::SqlitePool) {
         backup_keep: 14,
         frontend_version: None,
         mcp_allowed_hosts: Vec::new(),
+        firmware_public_keys: Vec::new(),
         public_url: "http://localhost:3001".to_string(),
     };
 

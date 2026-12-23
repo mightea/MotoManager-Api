@@ -29,6 +29,9 @@ services:
       # admins can still refresh from the webapp).
       CURRENCY_REFRESH_ENABLED: "true"
       # LLM_BASE_URL / LLM_MODEL / LLM_API_KEY as needed
+      # Public key moto-monitor firmware must be signed with, see
+      # docs/battery-telemetry.md; unset = signatures are not checked.
+      # FIRMWARE_PUBLIC_KEY: "MCowBQYDK2VwAyEA…"
       # Optional Host allowlist for the MCP endpoint (/mcp); empty = disabled.
       # MCP_ALLOWED_HOSTS: "api.your.domain"
     volumes:

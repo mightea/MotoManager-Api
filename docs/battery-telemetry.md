@@ -104,15 +104,41 @@ Boards with MCUboot take a new firmware over Bluetooth; the server hands the ima
 
 | | |
 |---|---|
-| `GET /api/battery-firmware?hardware=0` | The images, newest version first (any signed-in user). `hardware` is the board variant from the monitor's device info. |
-| `POST /api/battery-firmware?hardware=0&fileName=…&notes=…` | Admin only. The body is the signed MCUboot image (`zephyr.signed.bin`); the version comes from its header. A version exists once per board variant (409 otherwise). |
-| `GET /api/battery-firmware/{id}/download` | The image as uploaded (any signed-in user). |
+| `GET /api/battery-firmware?hardware=0` | The published images, newest version first (any signed-in user). Admins add `includeDrafts=true` to see drafts. `hardware` is the board variant from the monitor's device info. |
+| `POST /api/battery-firmware?hardware=0&fileName=…&notes=…&draft=true` | Admin only. Without `draft=true` the image is published at once. The body is the signed MCUboot image (`zephyr.signed.bin`); the version comes from its header. A version exists once per board variant (409 otherwise). |
+| `GET /api/battery-firmware/{id}/download` | The image as uploaded (any signed-in user; drafts for admins only). |
+| `PUT /api/battery-firmware/{id}` | Admin only. `isPublished` publishes or withdraws, `notes` changes the text; only the keys sent change. |
+| `POST /api/battery-firmware/uploads` | The image from an MCP client, with the single-use permit (`mmu_…`, 15 minutes) from `start_firmware_upload`. Stored as a draft. |
 | `DELETE /api/battery-firmware/{id}` | Admin only. |
 
 ```bash
-curl -X POST "https://moto-api.example.com/api/battery-firmware?hardware=0&notes=Fix" \
+curl -X POST "https://moto-api.example.com/api/battery-firmware?hardware=0&notes=Fix&draft=true" \
   -H "Authorization: Bearer $ADMIN_SESSION" -H "Content-Type: application/octet-stream" \
   --data-binary @build/firmware/zephyr/zephyr.signed.bin
 ```
 
-The server does not check the signature; the board does. The entry carries the file's SHA-256 so a client can check its download.
+The entry carries the file's SHA-256 so a client can check its download.
+
+### Signature
+
+The board checks the signature in any case. Set `FIRMWARE_PUBLIC_KEY` so the
+server does too and refuses images signed with another key, on upload and
+again on publishing. Without it images are stored unchecked and listed with
+`signatureVerified: false`. The value is the base64 line of the public key;
+the private key never goes to the server:
+
+```bash
+openssl pkey -in ~/.keys/moto-monitor.pem -pubout | sed '/-----/d'
+```
+
+Several keys, separated by commas, cover a key change. An invalid value stops
+the server from starting.
+
+### Releasing
+
+In the webapp: Admin › Monitor-Firmware. Over MCP: with a token that has
+firmware access (see "MCP server" in the README).
+
+1. Upload the image as a draft for its board variant.
+2. Publish it. The app offers it to every board of that variant running an older version.
+3. Withdraw it if something is wrong. Boards that have it keep it, so a fix needs a higher version.

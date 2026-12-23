@@ -30,7 +30,10 @@ use super::{
     MAX_STATE_LEN, SCOPES,
 };
 use crate::{
-    auth::{api_token::hash_token, AuthUser, NotImpersonated},
+    auth::{
+        api_token::{check_firmware_access, hash_token},
+        AuthUser, NotImpersonated,
+    },
     config::Config,
     error::{AppError, AppResult},
     models::OauthClient,
@@ -246,6 +249,9 @@ pub struct ConsentDecision {
     pub code_challenge: String,
     pub code_challenge_method: Option<String>,
     pub resource: Option<String>,
+    /// Admins only: lets the grant manage moto-monitor firmware.
+    #[serde(default)]
+    pub firmware_access: bool,
     /// "allow" or "deny".
     pub decision: String,
 }
@@ -305,6 +311,7 @@ pub async fn consent_decide(
                     "scope must be 'read' or 'write'".to_string(),
                 ));
             }
+            check_firmware_access(&user, &body.scope, body.firmware_access)?;
             let code = issue_code(&pool, &config, &client, user.id, &body).await?;
             let mut pairs = vec![("code", code.as_str()), ("iss", config.public_url.as_str())];
             if let Some(state) = state {
@@ -353,7 +360,8 @@ async fn issue_code(
         .await?;
     sqlx::query(
         "INSERT INTO oauthAuthorizationCodes (codeHash, clientId, userId, scope, redirectUri, \
-         codeChallenge, resource, createdAt, expiresAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         codeChallenge, resource, createdAt, expiresAt, firmwareAccess) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(hash_token(&code))
     .bind(client.id)
@@ -364,6 +372,7 @@ async fn issue_code(
     .bind(&resource)
     .bind(now.to_rfc3339())
     .bind(expires_at.to_rfc3339())
+    .bind(body.firmware_access)
     .execute(pool)
     .await?;
     Ok(code)

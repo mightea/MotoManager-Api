@@ -7,15 +7,19 @@
 //! - **Authorization** is user-level only. Tools receive an [`McpPrincipal`]
 //!   and call the same handlers the apps use, with the token's user — so every
 //!   ownership check (`verify_motorcycle_ownership`, `verify_part_ownership`,
-//!   `userId = ?` filters) applies unchanged. No tool consults the user's
-//!   role and no admin handler is reachable, so an administrator's token is
-//!   exactly as powerful as anyone else's.
+//!   `userId = ?` filters) applies unchanged. An administrator's token is
+//!   exactly as powerful as anyone else's, with one exception:
+//! - **Firmware** (`FIRMWARE_TOOLS`): managing moto-monitor firmware is an
+//!   admin function. Those tools exist only for a token an admin explicitly
+//!   gave `firmwareAccess`, and only while that user is an admin. For every
+//!   other token they are neither listed nor callable. Uploads arrive as
+//!   drafts; reaching the users takes a separate publish call.
 //! - **Scope**: read tokens may only call tools annotated `read_only_hint`;
 //!   the check is central (`call_tool`) and defaults to "write" for any tool
 //!   without an explicit read-only annotation.
-//! - **Writes never delete**: create/log tools, one issue status change, and
+//! - **Writes never delete user data**: create/log tools, one issue status change, and
 //!   field-level edits of motorcycles and their previous owners (master data
-//!   only; history is untouched). Inputs are validated (`validate`) before a
+//!   only; history is untouched). Only firmware drafts can be deleted. Inputs are validated (`validate`) before a
 //!   handler is called and unknown fields are rejected.
 //! - **Audit**: every tool call is written to `mcpAuditLog` with its outcome.
 

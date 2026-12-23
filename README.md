@@ -29,6 +29,7 @@ Rust backend for MotoManager — a motorcycle maintenance and management applica
    RUST_LOG=info
    MCP_ALLOWED_HOSTS=                # optional Host allowlist for /mcp, see "MCP server"
    BACKEND_URL=http://localhost:3001 # public API base URL (OAuth issuer / MCP resource)
+   FIRMWARE_PUBLIC_KEY=              # key moto-monitor firmware must be signed with, see docs/battery-telemetry.md
    CURRENCY_REFRESH_ENABLED=true     # daily exchange-rate refresh (false = manual only)
    ```
 
@@ -213,6 +214,9 @@ Readings from moto-monitor boards, posted by a relay (Home Assistant, later the 
 | GET | `/api/motorcycles/{id}/battery` | Monitor, latest reading, history and events of a bike |
 | GET / POST | `/api/settings/telemetry-tokens` | List or create relay tokens |
 | DELETE | `/api/settings/telemetry-tokens/{id}` | Revoke a relay token |
+| GET / POST | `/api/battery-firmware` | List or (admin) upload moto-monitor firmware |
+| PUT / DELETE | `/api/battery-firmware/{id}` | Publish, withdraw, describe or delete firmware (admin) |
+| GET | `/api/battery-firmware/{id}/download` | Download a firmware image |
 
 ### MCP server
 
@@ -224,15 +228,22 @@ data. It is implemented in `src/mcp/` on top of the same handlers the apps use.
 - **Auth**: a personal API token (`mm_…`, created under Settings) sent as
   `Authorization: Bearer`. Session tokens are not accepted on `/mcp`, and API
   tokens are not accepted on `/api/*`.
-- **User-level only**: every tool runs as the token's user through the normal
-  ownership checks. No admin handler is reachable, so an admin's token sees
-  exactly their own data. Impersonation sessions cannot create or revoke tokens.
+- **User-level by default**: every tool runs as the token's user through the normal
+  ownership checks. An admin's token sees exactly their own data.
+  Impersonation sessions cannot create or revoke tokens.
+- **Firmware access** (the only admin function): an admin can tick "Monitor-Firmware
+  verwalten" when creating a write token or on the OAuth consent page. Such a
+  token also gets `list_firmware`, `start_firmware_upload`,
+  `update_firmware_notes`, `publish_firmware`, `withdraw_firmware` and
+  `delete_firmware_draft`, for as long as its user is an admin. Other tokens
+  neither see nor can call them. Uploads are drafts until published.
 - **Scopes**: `read` tokens can call only tools annotated `readOnlyHint`;
   `write` tokens can additionally call the write tools: the additive ones
   (log maintenance/fuel, create issue, update issue status, add expense,
   create part, add stock, consume part) and the master-data ones (create and
   update motorcycle incl. marking it sold; add, update and reorder previous
-  owners). Updates change only the fields passed. Nothing deletes.
+  owners). Updates change only the fields passed. Nothing deletes
+  user data.
 - **Validation**: dates must be `YYYY-MM-DD`, numbers are range-checked,
   enumerations and currencies are validated against the configured values,
   text is trimmed and length-capped, unknown arguments are rejected. An

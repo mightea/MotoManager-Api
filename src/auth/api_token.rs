@@ -3,7 +3,8 @@
 //! Deliberately separate from browser/app sessions: a session token is never
 //! accepted on `/mcp`, and an API token is never accepted on `/api/*`. That
 //! keeps the AI surface opt-in per token and scoped — a token identifies one
-//! user and one scope, and it never carries the user's admin role.
+//! user and one scope, and it never carries the user's admin role. The one
+//! exception is `firmwareAccess`, which an admin can switch on per token.
 
 use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
@@ -61,13 +62,28 @@ impl TokenScope {
 
 /// The identity an MCP request acts as. Built from a valid API token by the
 /// `/mcp` middleware and handed to every tool. Note what is *not* here: no
-/// admin flag, no session — tools only ever see a plain user.
+/// session, and no admin rights beyond `firmware_access`.
 #[derive(Debug, Clone)]
 pub struct McpPrincipal {
     pub user: User,
     pub token_id: i64,
     pub token_name: String,
     pub scope: TokenScope,
+    /// The token was given firmware access and its user is an admin right now.
+    pub firmware_access: bool,
+}
+
+/// Firmware access can only be given by an admin, to a token that may write.
+pub fn check_firmware_access(user: &User, scope: &str, requested: bool) -> AppResult<()> {
+    if requested && user.role != "admin" {
+        return Err(AppError::Forbidden);
+    }
+    if requested && scope != TokenScope::Write.as_str() {
+        return Err(AppError::BadRequest(
+            "firmwareAccess requires scope 'write'".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn generate_token() -> String {
@@ -151,6 +167,7 @@ pub async fn authenticate_api_token(pool: &SqlitePool, token: &str) -> AppResult
     }
 
     Ok(McpPrincipal {
+        firmware_access: api_token.firmware_access && user.role == "admin",
         user,
         token_id: api_token.id,
         token_name: api_token.name,

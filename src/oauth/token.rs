@@ -266,8 +266,8 @@ async fn exchange_code(
     let refresh_token = generate_refresh_token();
     let token_id = sqlx::query(
         "INSERT INTO apiTokens (userId, name, tokenHash, tokenPrefix, scope, createdAt, expiresAt, \
-         kind, oauthClientId, refreshTokenHash, refreshExpiresAt) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'oauth', ?, ?, ?)",
+         kind, oauthClientId, refreshTokenHash, refreshExpiresAt, firmwareAccess) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'oauth', ?, ?, ?, ?)",
     )
     .bind(record.user_id)
     .bind(&client.client_name)
@@ -279,6 +279,7 @@ async fn exchange_code(
     .bind(client.id)
     .bind(hash_token(&refresh_token))
     .bind((now + Duration::days(REFRESH_TOKEN_TTL_DAYS)).to_rfc3339())
+    .bind(record.firmware_access)
     .execute(pool)
     .await?
     .last_insert_rowid();

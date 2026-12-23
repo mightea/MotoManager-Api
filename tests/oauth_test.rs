@@ -79,6 +79,7 @@ async fn setup() -> TestEnv {
         backup_keep: 14,
         frontend_version: None,
         mcp_allowed_hosts: Vec::new(),
+        firmware_public_keys: Vec::new(),
         public_url: PUBLIC_URL.to_string(),
     };
     let rp_origin = url::Url::parse(WEB_ORIGIN).unwrap();
@@ -1188,4 +1189,49 @@ async fn personal_tokens_keep_their_old_contract() {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(CODE_VERIFIER)),
         CODE_CHALLENGE
     );
+}
+
+#[tokio::test]
+async fn only_an_admin_can_grant_firmware_access() {
+    let env = setup().await;
+    let client_id = register_client(&env, "Claude").await;
+    let consent = |scope: &str| {
+        json!({
+            "clientId": client_id,
+            "redirectUri": REDIRECT_URI,
+            "scope": scope,
+            "codeChallenge": CODE_CHALLENGE,
+            "codeChallengeMethod": "S256",
+            "decision": "allow",
+            "firmwareAccess": true,
+        })
+    };
+    let uri = "/api/oauth/consent";
+    let session = Some(env.alice_session.as_str());
+    let (status, _) = post_json(&env, uri, session, consent("write")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    sqlx::query("UPDATE users SET role = 'admin' WHERE username = 'alice'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (status, _) = post_json(&env, uri, session, consent("read")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = post_json(&env, uri, session, consent("write")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let code = query_param(body["redirectUrl"].as_str().unwrap(), "code").unwrap();
+    let (status, _) = exchange_code(&env, &client_id, &code).await;
+    assert_eq!(status, StatusCode::OK);
+    let access = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT firmwareAccess FROM apiTokens WHERE revokedAt IS NULL",
+        )
+    };
+    assert!(access().fetch_one(&env.pool).await.unwrap());
+
+    // Connecting again without it takes it away.
+    let code = obtain_code(&env, &client_id, "write").await;
+    let (status, _) = exchange_code(&env, &client_id, &code).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!access().fetch_one(&env.pool).await.unwrap());
 }

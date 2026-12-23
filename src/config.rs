@@ -44,6 +44,9 @@ pub struct Config {
     /// clients (claude.ai, Claude Desktop) can discover the authorization
     /// server. Defaults to `http://localhost:<port>` for development.
     pub public_url: String,
+    /// Public keys moto-monitor firmware must be signed with
+    /// (`FIRMWARE_PUBLIC_KEY`). Empty = images are stored unchecked.
+    pub firmware_public_keys: Vec<crate::firmware_signature::PublicKey>,
 }
 
 /// `User-Agent` for the server's own outbound requests to third-party
@@ -124,6 +127,9 @@ impl Config {
                 env::var("PUBLIC_URL").ok(),
                 port,
             ),
+            firmware_public_keys: crate::firmware_signature::parse_public_keys(
+                &env::var("FIRMWARE_PUBLIC_KEY").unwrap_or_default(),
+            )?,
         })
     }
 

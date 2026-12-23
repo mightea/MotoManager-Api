@@ -3,6 +3,7 @@ pub mod backup;
 pub mod config;
 pub mod currency_rates;
 pub mod error;
+pub mod firmware_signature;
 pub mod fleet_analysis;
 pub mod handlers;
 pub mod image_limits;
@@ -186,7 +187,14 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route(
             "/api/battery-firmware/{id}",
-            delete(handlers::battery_firmware::delete_battery_firmware),
+            put(handlers::battery_firmware::update_battery_firmware)
+                .delete(handlers::battery_firmware::delete_battery_firmware),
+        )
+        .route(
+            "/api/battery-firmware/uploads",
+            post(handlers::battery_firmware::upload_with_permit).layer(DefaultBodyLimit::max(
+                handlers::battery_firmware::MAX_FIRMWARE_BYTES,
+            )),
         )
         .route(
             "/api/battery-firmware/{id}/download",
