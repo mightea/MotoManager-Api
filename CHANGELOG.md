@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.34.0](https://github.com/mightea/MotoManager-Api/compare/v0.33.0...v0.34.0) (2026-12-23)
+
+
+### Features
+
+* monitor firmware changelog and installed versions ([a9185fb](https://github.com/mightea/MotoManager-Api/commit/a9185fb779a5a1e0811fd76f7773caf93882aeb3))
+
 ## [0.33.0](https://github.com/mightea/MotoManager-Api/compare/v0.32.0...v0.33.0) (2026-12-23)
 
 
