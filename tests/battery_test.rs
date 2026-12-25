@@ -712,6 +712,88 @@ async fn a_relay_that_only_knows_the_bike_reports_by_motorcycle() {
     assert_eq!(monitors(&app, &session).await.len(), 1);
 }
 
+/// Assigns a monitor to a bike and returns the monitors afterwards.
+async fn assign(
+    app: &axum::Router,
+    session: &str,
+    monitor: &Value,
+    motorcycle_id: i64,
+) -> Vec<Value> {
+    let (status, body) = json_request(
+        app,
+        session,
+        Method::PUT,
+        format!("/api/battery-monitors/{}", monitor["id"]),
+        json!({ "motorcycleId": motorcycle_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    monitors(app, session).await
+}
+
+/// The app reported for one bike, then the user moved that stand-in to
+/// another. It keeps its first identifier, but belongs to the second bike.
+#[tokio::test]
+async fn a_stand_in_moved_to_another_bike_is_merged_there() {
+    // The board is assigned to the bike the stand-in moved to, or to the one
+    // it was made for.
+    for to_the_new_bike in [true, false] {
+        let (app, session, first_bike, pool) = setup_test_app().await;
+        let second_bike = sqlx::query(
+            "INSERT INTO motorcycles (make, model, userId, initialOdo) \
+             SELECT make, 'K 75 S', userId, 0 FROM motorcycles WHERE id = ?",
+        )
+        .bind(first_bike)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        ingest(
+            &app,
+            &session,
+            json!([{
+                "motorcycleId": first_bike, "recordedAt": "2026-12-20T09:00:00Z",
+                "voltage": 12.6, "source": "ios",
+            }]),
+        )
+        .await;
+        let stand_in = monitors(&app, &session).await.remove(0);
+        assign(&app, &session, &stand_in, second_bike).await;
+
+        ingest(
+            &app,
+            &session,
+            json!([reading("2026-12-20T11:00:00Z", 12.5, false, false, 0.0)]),
+        )
+        .await;
+        let list = monitors(&app, &session).await;
+        let board = list.iter().find(|m| m["identifier"] == MAC).unwrap();
+        let target = if to_the_new_bike {
+            second_bike
+        } else {
+            first_bike
+        };
+        let list = assign(&app, &session, board, target).await;
+
+        let readings_of = |monitor: &Value| {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM batteryReadings WHERE monitorId = ?")
+                .bind(monitor["id"].as_i64().unwrap())
+                .fetch_one(&pool)
+        };
+        if to_the_new_bike {
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0]["id"], board["id"]);
+            assert_eq!(readings_of(board).await.unwrap(), 2);
+        } else {
+            // The other bike keeps its stand-in and history.
+            assert_eq!(list.len(), 2);
+            assert_eq!(readings_of(board).await.unwrap(), 1);
+            assert_eq!(readings_of(&stand_in).await.unwrap(), 1);
+        }
+    }
+}
+
 // ---- Firmware distribution -------------------------------------------------
 
 /// An MCUboot image: 32-byte header with the version, then a body.

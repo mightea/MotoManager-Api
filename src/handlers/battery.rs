@@ -685,6 +685,10 @@ pub async fn update_battery_monitor(
 
 /// A board was assigned to a bike that so far only had the monitor made for
 /// readings sent by motorcycle: its history moves to the board and it goes.
+///
+/// The user can move such a stand-in to another bike, and it keeps the
+/// identifier of the first one. So the bike it is assigned to decides; the
+/// identifier only counts for one without a bike.
 async fn absorb_bike_monitor(
     pool: &SqlitePool,
     monitor: &BatteryMonitor,
@@ -694,56 +698,62 @@ async fn absorb_bike_monitor(
     if monitor.identifier == identifier {
         return Ok(());
     }
-    let placeholder: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM batteryMonitors WHERE userId = ? AND identifier = ? AND id != ?",
+    let placeholders: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM batteryMonitors WHERE userId = ?1 AND id != ?2 \
+         AND ((motorcycleId = ?3 AND identifier GLOB 'bike:[0-9]*') \
+              OR (motorcycleId IS NULL AND identifier = ?4)) \
+         ORDER BY id",
     )
     .bind(monitor.user_id)
-    .bind(&identifier)
     .bind(monitor.id)
-    .fetch_optional(pool)
+    .bind(motorcycle_id)
+    .bind(&identifier)
+    .fetch_all(pool)
     .await?;
-    let Some(placeholder) = placeholder else {
+    if placeholders.is_empty() {
         return Ok(());
-    };
+    }
 
     let mut tx = pool.begin().await?;
-    // The app reports a bike's firmware to its stand-in: keep the newer report.
-    sqlx::query(
-        "UPDATE batteryMonitors SET firmwareVersion = p.firmwareVersion, \
+    for placeholder in placeholders {
+        // The app reports a bike's firmware to its stand-in: keep the newer report.
+        sqlx::query(
+            "UPDATE batteryMonitors SET firmwareVersion = p.firmwareVersion, \
          hardware = COALESCE(p.hardware, batteryMonitors.hardware), \
          firmwareReportedAt = p.firmwareReportedAt \
          FROM (SELECT firmwareVersion, hardware, firmwareReportedAt FROM batteryMonitors \
                WHERE id = ?2) AS p \
          WHERE batteryMonitors.id = ?1 \
            AND p.firmwareReportedAt > COALESCE(batteryMonitors.firmwareReportedAt, '')",
-    )
-    .bind(monitor.id)
-    .bind(placeholder)
-    .execute(&mut *tx)
-    .await?;
-    // What the board already has for the same moment stays; the rest moves.
-    sqlx::query("UPDATE OR IGNORE batteryReadings SET monitorId = ? WHERE monitorId = ?")
+        )
         .bind(monitor.id)
         .bind(placeholder)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE OR IGNORE batteryEvents SET monitorId = ? WHERE monitorId = ?")
-        .bind(monitor.id)
-        .bind(placeholder)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM batteryEvents WHERE monitorId = ?")
-        .bind(placeholder)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM batteryReadings WHERE monitorId = ?")
-        .bind(placeholder)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM batteryMonitors WHERE id = ?")
-        .bind(placeholder)
-        .execute(&mut *tx)
-        .await?;
+        // What the board already has for the same moment stays; the rest moves.
+        sqlx::query("UPDATE OR IGNORE batteryReadings SET monitorId = ? WHERE monitorId = ?")
+            .bind(monitor.id)
+            .bind(placeholder)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE OR IGNORE batteryEvents SET monitorId = ? WHERE monitorId = ?")
+            .bind(monitor.id)
+            .bind(placeholder)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM batteryEvents WHERE monitorId = ?")
+            .bind(placeholder)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM batteryReadings WHERE monitorId = ?")
+            .bind(placeholder)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM batteryMonitors WHERE id = ?")
+            .bind(placeholder)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query(
         "UPDATE batteryMonitors SET lastSeenAt = \
          (SELECT MAX(recordedAt) FROM batteryReadings WHERE monitorId = ?1) WHERE id = ?1",
