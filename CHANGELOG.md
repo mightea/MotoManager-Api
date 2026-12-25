@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.34.2](https://github.com/mightea/MotoManager-Api/compare/v0.34.1...v0.34.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* do not log an engine start as a battery charger ([944166c](https://github.com/mightea/MotoManager-Api/commit/944166cbed6cd1667adf698e9e3dd959ff377986))
+
 ## [0.34.1](https://github.com/mightea/MotoManager-Api/compare/v0.34.0...v0.34.1) (2026-12-25)
 
 
