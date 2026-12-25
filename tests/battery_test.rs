@@ -329,6 +329,109 @@ async fn a_ride_and_a_charge_become_events() {
     assert_eq!(crank["voltage"], 10.2);
 }
 
+/// Kinds of the stored events with their time of day, oldest first.
+async fn events(pool: &sqlx::SqlitePool) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT substr(occurredAt, 12, 8), kind FROM batteryEvents ORDER BY occurredAt, id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn expected(events: &[(&str, &str)]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .map(|(at, kind)| (at.to_string(), kind.to_string()))
+        .collect()
+}
+
+/// The board shows a rising voltage as "on a charger" until it recognises
+/// the engine, so an engine start must not leave a charger in the history.
+#[tokio::test]
+async fn an_engine_start_is_not_a_charger() {
+    // Directly from "on a charger" to running, and with a reading between.
+    for torn in [false, true] {
+        let (app, session, _, pool) = setup_test_app().await;
+        let mut readings = vec![
+            reading("2026-12-20T09:00:00Z", 12.8, false, false, 0.0),
+            reading("2026-12-20T09:10:27Z", 12.8, false, true, 0.0),
+        ];
+        if torn {
+            readings.push(reading("2026-12-20T09:10:36Z", 13.7, false, false, 0.0));
+        }
+        readings.push(reading("2026-12-20T09:10:37Z", 13.7, true, false, 0.0));
+        // One post each, as a relay does it.
+        for reading in readings {
+            ingest(&app, &session, json!([reading])).await;
+        }
+        assert_eq!(
+            events(&pool).await,
+            expected(&[("09:10:37", "rideStart")]),
+            "torn: {torn}"
+        );
+    }
+
+    // A charger that was on for longer stays, also if the engine ends it.
+    let (app, session, _, pool) = setup_test_app().await;
+    ingest(
+        &app,
+        &session,
+        json!([
+            reading("2026-12-20T09:00:00Z", 12.8, false, false, 0.0),
+            reading("2026-12-20T09:10:00Z", 13.2, false, true, 0.0),
+            reading("2026-12-20T11:00:00Z", 13.0, false, false, 0.0),
+            reading("2026-12-20T11:01:00Z", 13.7, true, false, 0.0),
+            reading("2026-12-20T12:00:00Z", 12.8, false, false, 0.0),
+            reading("2026-12-20T13:00:00Z", 13.2, false, true, 0.0),
+            reading("2026-12-20T15:00:00Z", 13.7, true, true, 0.0),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        events(&pool).await,
+        expected(&[
+            ("09:10:00", "chargeStart"),
+            ("11:00:00", "chargeEnd"),
+            ("11:01:00", "rideStart"),
+            ("12:00:00", "rideEnd"),
+            ("13:00:00", "chargeStart"),
+            ("15:00:00", "rideStart"),
+            ("15:00:00", "chargeEnd"),
+        ])
+    );
+}
+
+/// Home Assistant changes its entities one after the other and posts on each
+/// change: two posts in the same second, the second one with the new state.
+#[tokio::test]
+async fn a_change_of_state_in_the_same_second_is_kept() {
+    let (app, session, _, pool) = setup_test_app().await;
+    ingest(
+        &app,
+        &session,
+        json!([reading("2026-12-20T09:00:00Z", 12.8, false, false, 0.0)]),
+    )
+    .await;
+    let posts = [
+        reading("2026-12-20T09:10:36Z", 13.7, false, false, 0.0),
+        reading("2026-12-20T09:10:36Z", 13.7, true, false, 10.2),
+    ];
+    for post in &posts {
+        let (_, body) = ingest(&app, &session, json!([post])).await;
+        assert_eq!(body["accepted"], 1);
+    }
+    assert_eq!(
+        events(&pool).await,
+        expected(&[("09:10:37", "crank"), ("09:10:37", "rideStart")])
+    );
+    // Sending both again is still harmless.
+    for post in &posts {
+        let (_, body) = ingest(&app, &session, json!([post])).await;
+        assert_eq!(body["duplicates"], 1);
+    }
+}
+
 #[tokio::test]
 async fn unavailable_readings_are_skipped_and_nonsense_is_rejected() {
     let (app, session, _, _pool) = setup_test_app().await;

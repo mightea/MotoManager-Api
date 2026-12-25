@@ -45,7 +45,7 @@ automation:
   - id: motomanager_battery_relay
     alias: "MotoManager: Batteriemonitor weiterleiten"
     mode: queued
-    max: 5
+    max: 10
     variables:
       # The board's Bluetooth address (Settings -> Devices -> the BTHome device).
       monitor: "AA:BB:CC:DD:EE:FF"
@@ -77,6 +77,9 @@ automation:
       - condition: template
         value_template: "{{ states(voltage) | float(none) is not none }}"
     action:
+      # One broadcast changes several entities, one after the other. Without
+      # the wait the first change would send a mix of old and new values.
+      - delay: 1
       - action: rest_command.motomanager_battery
         data:
           monitor: "{{ monitor }}"

@@ -56,7 +56,9 @@ readings per request; rate-limited per client address (burst 120, then 1/s).
 - `recordedAt` defaults to now; a time more than 10 minutes ahead is set to now.
 - `crankMinimum` 0 means "no crank yet" and is stored as null.
 - `source`: `homeAssistant`, `ios`, `gateway` or `other` (default).
-- The same `monitor` + `recordedAt` again is ignored, so retries are safe.
+- The same reading again is ignored, so retries are safe. A reading with
+  another state (flags or crank minimum) in the same second is kept and
+  stored one second later: Home Assistant can post twice for one broadcast.
 - Several relays may report the same board. A reading within 30 seconds of a
   stored one that shows the same state (flags and crank minimum) counts as
   the same measurement and is dropped (`duplicates` in the answer); a change
@@ -85,6 +87,10 @@ compared with the previous one:
 | `crank` (with `voltage`) | `crankMinimum` changed |
 | `rideStart` / `rideEnd` | `isRunning` changed |
 | `chargeStart` / `chargeEnd` | "charging while not running" changed |
+
+After an engine start the board reports "charging" until it recognises the
+engine. So a `rideStart` removes a charge that began less than 3 minutes
+before it: that was the alternator, not a charger.
 
 ## Reading
 

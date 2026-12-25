@@ -50,6 +50,10 @@ const MAX_EVENTS: i64 = 200;
 /// apart. A reading this close to a stored one that shows the same state is
 /// the same measurement and is dropped; a change of state is always kept.
 const DUPLICATE_WINDOW_SECONDS: i64 = 30;
+/// After an engine start the board says "on a charger" until it recognises
+/// the engine: from the rising voltage alone, up to two minutes long. A
+/// charge that began this shortly before the engine ran was the alternator.
+const ENGINE_START_WINDOW_SECONDS: i64 = 180;
 const MAX_FIRMWARE_VERSION_LEN: usize = 32;
 /// Identifier of the monitor made for a bike whose relay cannot name the
 /// board (iOS hides Bluetooth addresses), followed by the motorcycle id.
@@ -378,6 +382,70 @@ async fn is_duplicate(
     Ok(found.is_some())
 }
 
+/// The first free second from the reading's own on. Readings that reach this
+/// point carry news, but a relay that posts on every change can send two in
+/// one second, and there is one reading per second and monitor.
+async fn free_timestamp(
+    tx: &mut Transaction<'_, Sqlite>,
+    monitor_id: i64,
+    recorded_at: &str,
+) -> AppResult<String> {
+    let Ok(time) = DateTime::parse_from_rfc3339(recorded_at) else {
+        return Ok(recorded_at.to_string());
+    };
+    let time = time.with_timezone(&Utc);
+    for offset in 0..DUPLICATE_WINDOW_SECONDS {
+        let candidate = timestamp(time + Duration::seconds(offset));
+        let taken: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM batteryReadings WHERE monitorId = ? AND recordedAt = ?",
+        )
+        .bind(monitor_id)
+        .bind(&candidate)
+        .fetch_one(&mut **tx)
+        .await?;
+        if taken == 0 {
+            return Ok(candidate);
+        }
+    }
+    Ok(recorded_at.to_string())
+}
+
+/// Removes the charge that an engine start at `recorded_at` looked like.
+/// Returns whether there was one.
+async fn retract_engine_start_charge(
+    tx: &mut Transaction<'_, Sqlite>,
+    monitor_id: i64,
+    recorded_at: &str,
+) -> AppResult<bool> {
+    let Ok(time) = DateTime::parse_from_rfc3339(recorded_at) else {
+        return Ok(false);
+    };
+    let since =
+        timestamp(time.with_timezone(&Utc) - Duration::seconds(ENGINE_START_WINDOW_SECONDS));
+    let start: Option<String> = sqlx::query_scalar(
+        "SELECT MIN(occurredAt) FROM batteryEvents \
+         WHERE monitorId = ? AND kind = 'chargeStart' AND occurredAt BETWEEN ? AND ?",
+    )
+    .bind(monitor_id)
+    .bind(&since)
+    .bind(recorded_at)
+    .fetch_one(&mut **tx)
+    .await?;
+    let Some(start) = start else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "DELETE FROM batteryEvents WHERE monitorId = ? \
+         AND kind IN ('chargeStart', 'chargeEnd') AND occurredAt BETWEEN ? AND ?",
+    )
+    .bind(monitor_id)
+    .bind(&start)
+    .bind(recorded_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(true)
+}
+
 /// `POST /api/telemetry/battery`: stores a batch of readings. Accepts a
 /// telemetry token or a session. A monitor that is not known yet is created
 /// without a motorcycle. Sending a reading again is harmless, and so is a
@@ -411,7 +479,7 @@ pub async fn ingest_battery_readings(
     let mut accepted = 0;
     let mut duplicates = 0;
 
-    for reading in &readings {
+    for reading in &mut readings {
         let monitor_id = match monitor_ids.get(&reading.target) {
             Some(id) => *id,
             None => {
@@ -432,6 +500,7 @@ pub async fn ingest_battery_readings(
             duplicates += 1;
             continue;
         }
+        reading.recorded_at = free_timestamp(&mut tx, monitor_id, &reading.recorded_at).await?;
 
         let newest = sqlx::query_as::<_, BatteryReading>(
             "SELECT * FROM batteryReadings WHERE monitorId = ? ORDER BY recordedAt DESC LIMIT 1",
@@ -470,7 +539,13 @@ pub async fn ingest_battery_readings(
         // Events only for readings that move the timeline forward: a late
         // reading from a second relay must not invent a ride.
         if let Some(previous) = newest.filter(|p| p.recorded_at < reading.recorded_at) {
-            for (kind, voltage) in derive_events(&previous, reading) {
+            let mut events = derive_events(&previous, reading);
+            if events.iter().any(|(kind, _)| *kind == "rideStart")
+                && retract_engine_start_charge(&mut tx, monitor_id, &reading.recorded_at).await?
+            {
+                events.retain(|(kind, _)| *kind != "chargeEnd");
+            }
+            for (kind, voltage) in events {
                 sqlx::query(
                     "INSERT OR IGNORE INTO batteryEvents (monitorId, kind, occurredAt, voltage) \
                      VALUES (?, ?, ?, ?)",
