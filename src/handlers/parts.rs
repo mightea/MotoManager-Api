@@ -821,36 +821,6 @@ pub async fn import_part_image_from_url(
     Ok(Json(json!({ "part": meta })))
 }
 
-#[cfg(test)]
-mod image_source_tests {
-    use super::validate_image_source;
-
-    #[test]
-    fn accepts_allowlisted_https_hosts() {
-        assert!(validate_image_source(
-            "https://bmw-classic-media-prod.s3.eu-central-1.amazonaws.com/some-image.png"
-        )
-        .is_ok());
-        assert!(validate_image_source("https://admin.bmwbike.com/media/x.jpg").is_ok());
-    }
-
-    #[test]
-    fn rejects_everything_else() {
-        // Wrong host, wrong scheme, embedded credentials, explicit port, garbage.
-        for url in [
-            "https://example.com/x.png",
-            "https://evil.bmwbike.com.attacker.net/x.png",
-            "http://admin.bmwbike.com/x.png",
-            "https://user:pw@admin.bmwbike.com/x.png",
-            "https://admin.bmwbike.com:8443/x.png",
-            "not a url",
-            "file:///etc/passwd",
-        ] {
-            assert!(validate_image_source(url).is_err(), "{url}");
-        }
-    }
-}
-
 pub async fn delete_part_image(
     State(pool): State<SqlitePool>,
     State(config): State<Config>,
@@ -1599,4 +1569,34 @@ pub async fn delete_part_consumption(
     }
 
     Ok(Json(json!({ "message": "Part consumption deleted" })))
+}
+
+#[cfg(test)]
+mod image_source_tests {
+    use super::validate_image_source;
+
+    #[test]
+    fn accepts_allowlisted_https_hosts() {
+        assert!(validate_image_source(
+            "https://bmw-classic-media-prod.s3.eu-central-1.amazonaws.com/some-image.png"
+        )
+        .is_ok());
+        assert!(validate_image_source("https://admin.bmwbike.com/media/x.jpg").is_ok());
+    }
+
+    #[test]
+    fn rejects_everything_else() {
+        // Wrong host, wrong scheme, embedded credentials, explicit port, garbage.
+        for url in [
+            "https://example.com/x.png",
+            "https://evil.bmwbike.com.attacker.net/x.png",
+            "http://admin.bmwbike.com/x.png",
+            "https://user:pw@admin.bmwbike.com/x.png",
+            "https://admin.bmwbike.com:8443/x.png",
+            "not a url",
+            "file:///etc/passwd",
+        ] {
+            assert!(validate_image_source(url).is_err(), "{url}");
+        }
+    }
 }

@@ -82,7 +82,7 @@ pub fn factor_from_response(json: &serde_json::Value, code: &str) -> Result<f64,
 /// Turn a `base=CHF` quote (units of the currency per CHF) into the stored
 /// factor (CHF per unit of the currency).
 pub fn factor_from_quote(units_per_chf: f64) -> Option<f64> {
-    (units_per_chf.is_finite() && units_per_chf > 0.0).then(|| 1.0 / units_per_chf)
+    (units_per_chf.is_finite() && units_per_chf > 0.0).then_some(1.0 / units_per_chf)
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
