@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.34.1](https://github.com/mightea/MotoManager-Api/compare/v0.34.0...v0.34.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* merge a battery stand-in that was moved to another bike ([287db61](https://github.com/mightea/MotoManager-Api/commit/287db6135d1e8a1a75e41ac347f200e06a59fc2d))
+
 ## [0.34.0](https://github.com/mightea/MotoManager-Api/compare/v0.33.0...v0.34.0) (2026-12-23)
 
 
