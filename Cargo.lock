@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "moto-manager-api"
-version = "0.34.0"
+version = "0.34.1"
 dependencies = [
  "anyhow",
  "argon2",
