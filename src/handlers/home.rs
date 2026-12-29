@@ -440,6 +440,7 @@ pub async fn get_home_data(
             "saleOdo": moto.sale_odo,
             "initialOdo": initial_odo,
             "odometer": current_odo,
+            "odometerUnit": moto.odometer_unit,
             "odometerThisYear": odo_this_year,
             "numberOfIssues": open_issues_count,
             "lastActivity": last_activity,

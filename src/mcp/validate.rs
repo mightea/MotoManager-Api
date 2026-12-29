@@ -36,6 +36,7 @@ pub const ISSUE_PRIORITIES: &[&str] = &["low", "medium", "high"];
 pub const ISSUE_STATUSES: &[&str] = &["new", "in_progress", "done"];
 pub const BRAKE_TYPES: &[&str] = &["disc", "drum"];
 pub const DRIVE_TYPES: &[&str] = &["chain", "shaft"];
+pub const ODOMETER_UNITS: &[&str] = &["km", "mi"];
 pub const MOTORCYCLE_STATUSES: &[&str] = &["active", "sold"];
 pub const EXPENSE_CATEGORIES: &[&str] = &[
     "Versicherung",

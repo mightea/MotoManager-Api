@@ -21,6 +21,7 @@ pub mod model_series;
 pub mod motorcycle_details;
 pub mod motorcycles;
 pub mod odometer_changes;
+pub mod odometer_unit;
 pub mod part_import;
 pub mod parts;
 pub mod passkey;

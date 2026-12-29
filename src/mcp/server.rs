@@ -53,7 +53,9 @@ use crate::{
 
 const SERVER_INSTRUCTIONS: &str = "MotoManager is a motorcycle fleet manager (maintenance log, \
 fuel stops, issues, parts inventory, recurring expenses). All tools act as the owner of the API \
-token and only ever see that user's own data. Dates are YYYY-MM-DD, distances are kilometres, \
+token and only ever see that user's own data. Dates are YYYY-MM-DD, distances are kilometres \
+(a motorcycle with odometerUnit \"mi\" has a mile instrument: convert what the user reads off it, \
+1 mi = 1.609344 km, and answer in miles), \
 fuel is litres. Call list_motorcycles first to learn the motorcycle IDs, and pass an \
 idempotency_key when you might retry a write. Motorcycles and their previous owners can be \
 created and edited (update_motorcycle, update_previous_owner change only the fields you pass); \
@@ -426,6 +428,10 @@ pub struct CreateMotorcycleParams {
     pub sidecar_brake_type: Option<String>,
     /// Final drive: chain or shaft.
     pub drive_type: Option<String>,
+    /// Unit the bike's instrument counts in, for display in the user's apps:
+    /// km or mi. Distances passed to and returned by the tools stay in
+    /// kilometres; existing readings are not converted.
+    pub odometer_unit: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -478,6 +484,10 @@ pub struct UpdateMotorcycleParams {
     pub sidecar_brake_type: Option<String>,
     /// Final drive: chain or shaft.
     pub drive_type: Option<String>,
+    /// Unit the bike's instrument counts in, for display in the user's apps:
+    /// km or mi. Distances passed to and returned by the tools stay in
+    /// kilometres; existing readings are not converted.
+    pub odometer_unit: Option<String>,
     /// Lifecycle status: active or sold. A sold motorcycle keeps its whole
     /// history; set it back to active to undo.
     pub status: Option<String>,
@@ -595,6 +605,7 @@ struct MotorcycleAttrs {
     rear_brake_type: Option<String>,
     sidecar_brake_type: Option<String>,
     drive_type: Option<String>,
+    odometer_unit: Option<String>,
     status: Option<String>,
     sold_date: Option<String>,
     buyer_name: Option<String>,
@@ -691,6 +702,14 @@ impl MotorcycleAttrs {
         put(
             "driveType",
             v::optional_one_of("drive_type", self.drive_type.as_deref(), v::DRIVE_TYPES)?,
+        );
+        put(
+            "odometerUnit",
+            v::optional_one_of(
+                "odometer_unit",
+                self.odometer_unit.as_deref(),
+                v::ODOMETER_UNITS,
+            )?,
         );
         put(
             "status",
@@ -1462,6 +1481,7 @@ impl McpServer {
             rear_brake_type: args.rear_brake_type,
             sidecar_brake_type: args.sidecar_brake_type,
             drive_type: args.drive_type,
+            odometer_unit: args.odometer_unit,
             ..Default::default()
         }
         .into_fields()?;
@@ -1526,6 +1546,7 @@ impl McpServer {
             rear_brake_type: args.rear_brake_type,
             sidecar_brake_type: args.sidecar_brake_type,
             drive_type: args.drive_type,
+            odometer_unit: args.odometer_unit,
             status: args.status,
             sold_date: args.sold_date,
             buyer_name: args.buyer_name,

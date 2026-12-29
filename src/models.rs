@@ -112,6 +112,9 @@ pub struct Motorcycle {
     pub buyer_name: Option<String>,
     /// Odometer at the sale (migration 059); None when unknown.
     pub sale_odo: Option<i64>,
+    /// Unit the instrument counts in: "km" | "mi" (migration 070). Stored
+    /// distances are kilometres either way.
+    pub odometer_unit: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -154,6 +157,8 @@ pub struct MotorcycleWithStats {
     pub sale_currency_code: Option<String>,
     pub buyer_name: Option<String>,
     pub sale_odo: Option<i64>,
+    /// See `Motorcycle::odometer_unit` (migration 070).
+    pub odometer_unit: String,
     pub open_issues: i64,
     pub maintenance_count: i64,
     pub latest_odo: Option<i64>,

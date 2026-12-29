@@ -76,6 +76,18 @@ fn normalize_status(raw: Option<&str>) -> Option<String> {
     }
 }
 
+/// Unit of the bike's instrument (migration 070): absent or empty is None,
+/// anything but "km" / "mi" an error.
+pub(crate) fn validate_odometer_unit(raw: Option<&str>) -> AppResult<Option<String>> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(unit @ ("km" | "mi")) => Ok(Some(unit.to_string())),
+        Some(_) => Err(AppError::BadRequest(
+            "odometerUnit must be \"km\" or \"mi\"".to_string(),
+        )),
+    }
+}
+
 /// An odometer reading can't be negative; None (unknown) is fine.
 fn validate_sale_odo(sale_odo: Option<i64>) -> AppResult<Option<i64>> {
     match sale_odo {
@@ -105,7 +117,7 @@ pub(crate) fn format_image_url(image: Option<String>) -> Option<String> {
 
 /// A motorcycle as the API returns it: the row plus the additive
 /// `odometerChanges` / `odometerOffset` keys (migration 065).
-async fn motorcycle_json(pool: &SqlitePool, motorcycle: Motorcycle) -> AppResult<Value> {
+pub(crate) async fn motorcycle_json(pool: &SqlitePool, motorcycle: Motorcycle) -> AppResult<Value> {
     let changes = odometer_changes::load_changes(pool, motorcycle.id).await?;
     let mut value = serde_json::to_value(motorcycle).unwrap_or(json!({}));
     odometer_changes::attach_to_motorcycle(&mut value, &changes);
@@ -268,6 +280,8 @@ pub(crate) async fn create_motorcycle_from_fields(
     let sale_currency_code = create_text(&fields, "saleCurrencyCode");
     let buyer_name = create_text(&fields, "buyerName");
     let sale_odo = validate_sale_odo(fields.get("saleOdo").and_then(|v| v.trim().parse().ok()))?;
+    let odometer_unit = validate_odometer_unit(fields.get("odometerUnit").map(String::as_str))?
+        .unwrap_or_else(|| "km".to_string());
 
     let id = sqlx::query(
         "INSERT INTO motorcycles
@@ -275,8 +289,8 @@ pub(crate) async fn create_motorcycle_from_fields(
             image, isVeteran, hasSidecar, hasUnknownOwners, firstRegistration, initialOdo, manualOdo,
             purchaseDate, purchasePrice, normalizedPurchasePrice, currencyCode, fuelTankSize, seriesId,
             frontBrakeType, rearBrakeType, sidecarBrakeType, driveType,
-            status, soldDate, salePrice, normalizedSalePrice, saleCurrencyCode, buyerName, saleOdo)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            status, soldDate, salePrice, normalizedSalePrice, saleCurrencyCode, buyerName, saleOdo, odometerUnit)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&make)
     .bind(&model)
@@ -310,6 +324,7 @@ pub(crate) async fn create_motorcycle_from_fields(
     .bind(&sale_currency_code)
     .bind(&buyer_name)
     .bind(sale_odo)
+    .bind(&odometer_unit)
     .execute(pool)
     .await?
     .last_insert_rowid();
@@ -582,6 +597,10 @@ pub(crate) async fn apply_motorcycle_update(
     let sale_currency_code = merge_text(&fields, "saleCurrencyCode", existing.sale_currency_code);
     let buyer_name = merge_text(&fields, "buyerName", existing.buyer_name);
     let sale_odo = validate_sale_odo(merge_number(&fields, "saleOdo", existing.sale_odo))?;
+    // Changes the display unit only; `odometer_unit::set_odometer_unit` also
+    // converts readings that were entered in miles.
+    let odometer_unit = validate_odometer_unit(fields.get("odometerUnit").map(String::as_str))?
+        .unwrap_or(existing.odometer_unit);
 
     sqlx::query(
         "UPDATE motorcycles SET
@@ -590,7 +609,7 @@ pub(crate) async fn apply_motorcycle_update(
            hasSidecar = ?, hasUnknownOwners = ?, firstRegistration = ?, initialOdo = ?, manualOdo = ?, purchaseDate = ?,
            purchasePrice = ?, normalizedPurchasePrice = ?, currencyCode = ?, fuelTankSize = ?,
            seriesId = ?, frontBrakeType = ?, rearBrakeType = ?, sidecarBrakeType = ?, driveType = ?,
-           status = ?, soldDate = ?, salePrice = ?, normalizedSalePrice = ?, saleCurrencyCode = ?, buyerName = ?, saleOdo = ?
+           status = ?, soldDate = ?, salePrice = ?, normalizedSalePrice = ?, saleCurrencyCode = ?, buyerName = ?, saleOdo = ?, odometerUnit = ?
            WHERE id = ? AND userId = ?",
     )
     .bind(&make)
@@ -624,6 +643,7 @@ pub(crate) async fn apply_motorcycle_update(
     .bind(&sale_currency_code)
     .bind(&buyer_name)
     .bind(sale_odo)
+    .bind(&odometer_unit)
     .bind(id)
     .bind(user_id)
     .execute(pool)

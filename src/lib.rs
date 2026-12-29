@@ -155,6 +155,10 @@ pub fn build_app(state: AppState) -> Router {
                 .delete(handlers::previous_owners::delete_previous_owner),
         )
         .route(
+            "/api/motorcycles/{id}/odometer-unit",
+            put(handlers::odometer_unit::set_odometer_unit),
+        )
+        .route(
             "/api/motorcycles/{id}/odometer-changes",
             get(handlers::odometer_changes::list_odometer_changes)
                 .post(handlers::odometer_changes::create_odometer_change),
