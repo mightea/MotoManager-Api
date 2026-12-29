@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.0](https://github.com/mightea/MotoManager-Api/compare/v0.34.2...v0.35.0) (2026-12-29)
+
+
+### Features
+
+* odometer unit per motorcycle ([9a71d31](https://github.com/mightea/MotoManager-Api/commit/9a71d31810a271187c1dd05a050ee064917696fb))
+
 ## [0.34.2](https://github.com/mightea/MotoManager-Api/compare/v0.34.1...v0.34.2) (2026-12-25)
 
 
